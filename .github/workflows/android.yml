@@ -58,7 +58,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  NDK_VERSION: "27.2.12479018" # NDK r27c; ships per-API clang wrappers for API 24 and 35
+  NDK_VERSION: "27.3.13750724" # NDK r27d; available on hosted Android runners
 
 jobs:
   matrix-build:
@@ -182,17 +182,18 @@ jobs:
           # struct layouts on 32-bit armv7, host headers everywhere).
           BINDGEN_ENV="BINDGEN_EXTRA_CLANG_ARGS_${{ matrix.toolchain_env }}"
           BINDGEN_ARGS="--target=${{ matrix.clang_base }}${{ matrix.api }} --sysroot=$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
-          LIBCLANG="$PRE/../lib64/libclang.so"
-          if [ ! -f "$LIBCLANG" ]; then
-            echo "::error::NDK libclang not found: $LIBCLANG"
+          LIBCLANG="$(find "$NDK_ROOT/toolchains/llvm/prebuilt" -type f -name libclang.so -print -quit)"
+          if [ -z "$LIBCLANG" ]; then
+            echo "::error::NDK libclang.so not found below $NDK_ROOT/toolchains/llvm/prebuilt"
             exit 1
           fi
+          LIBCLANG_PATH="$(dirname "$LIBCLANG")"
           {
             echo "BINDGEN_ENV=$BINDGEN_ENV"
             echo "$BINDGEN_ENV=$BINDGEN_ARGS"
             echo "BINDGEN_TARGET=${{ matrix.clang_base }}${{ matrix.api }}"
             echo "BINDGEN_SYSROOT=$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
-            echo "LIBCLANG_PATH=$PRE/../lib64"
+            echo "LIBCLANG_PATH=$LIBCLANG_PATH"
             echo "ANDROID_NDK_ROOT=$NDK_ROOT"
             # Linker + C compiler for rustc and the `cc` build scripts
             # (rquickjs-sys, ring, tree-sitter, sqlite, ...). The per-API clang
