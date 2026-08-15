@@ -18981,7 +18981,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
                                 ))
                             };
 
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
                             {
                                 use std::io::Read;
                                 use std::os::fd::AsRawFd;
@@ -19086,7 +19086,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
                                 Ok(BASE64_STANDARD.encode(buffer))
                             }
 
-                            #[cfg(not(target_os = "linux"))]
+                            #[cfg(not(any(target_os = "linux", target_os = "android")))]
                             {
                                 use std::io::Read;
 
@@ -24794,7 +24794,10 @@ mod tests {
                 .await
                 .expect("register ctx parity extension");
             runtime
-                .eval(&privileged_test_script(&runtime, CTX_PARITY_DISPATCH_SEQUENCE))
+                .eval(&privileged_test_script(
+                    &runtime,
+                    CTX_PARITY_DISPATCH_SEQUENCE,
+                ))
                 .await
                 .expect("dispatch ctx parity events");
             drain_until_idle(&runtime, &clock).await;
@@ -24841,10 +24844,7 @@ mod tests {
             // SessionManager shim reflects the most recent host session
             // identity; inMemory() instances always report null.
             assert_eq!(probe["shimAfterInMemory"]["id"], json!("sess-memory"));
-            assert_eq!(
-                probe["shimAfterInMemory"]["file"],
-                serde_json::Value::Null
-            );
+            assert_eq!(probe["shimAfterInMemory"]["file"], serde_json::Value::Null);
             assert_eq!(probe["shimAfterInMemory"]["dir"], serde_json::Value::Null);
             assert_eq!(probe["shimDetached"]["id"], serde_json::Value::Null);
             assert_eq!(probe["shimDetached"]["file"], serde_json::Value::Null);
@@ -29134,6 +29134,32 @@ export const bundled = globalThis.__doomWadFinderProbe.bundled;
         });
     }
 
+    // The TOCTOU-hardened host-read path re-resolves the opened handle via
+    // `/proc/self/fd/<fd>` and re-checks the resolved path against the allowed
+    // roots. Linux and Android share that path; this proves the mechanism
+    // (readlink + strip_unc_prefix + safe_canonicalize) resolves to the same
+    // canonical path the policy check sees.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn pijs_host_read_proc_self_fd_resolves_to_canonical_path() {
+        use std::os::fd::AsRawFd;
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let probe = temp_dir.path().join("probe.txt");
+        std::fs::write(&probe, "probe").expect("write probe");
+
+        let file = std::fs::File::open(&probe).expect("open probe");
+        let resolved = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .expect("readlink /proc/self/fd must resolve");
+        let resolved = crate::extensions::strip_unc_prefix(resolved);
+        let canonical = crate::extensions::safe_canonicalize(&probe);
+
+        assert_eq!(
+            resolved, canonical,
+            "host-read fd verification must resolve to the canonical opened path"
+        );
+    }
+
     #[test]
     fn pijs_host_write_denies_cross_extension_root_access() {
         futures::executor::block_on(async {
@@ -29198,7 +29224,7 @@ export const bundled = globalThis.__doomWadFinderProbe.bundled;
         });
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn pijs_registered_tmp_roots_reach_host_while_generic_tmp_stays_scoped() {
         futures::executor::block_on(async {

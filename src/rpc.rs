@@ -3795,7 +3795,7 @@ mod retry_tests {
         });
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn run_bash_rpc_cancelled_context_kills_process_tree() {
         asupersync::test_utils::run_test(|| async {
@@ -4850,16 +4850,17 @@ async fn run_bash_rpc(
     command: &str,
     mut abort_rx: oneshot::Receiver<()>,
 ) -> Result<BashRpcResult> {
-    let shell = ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).exists())
-        .unwrap_or("sh");
+    let shell = crate::tools::resolve_shell(None);
 
     let command = format!("trap 'code=$?; wait; exit $code' EXIT\n{command}");
 
-    let mut child = std::process::Command::new(shell);
+    let mut child = std::process::Command::new(&shell.path);
+    if shell.is_bash {
+        child.arg("-lc");
+    } else {
+        child.arg("-c");
+    }
     child
-        .arg("-c")
         .arg(&command)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())

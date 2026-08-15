@@ -868,7 +868,9 @@ struct LegacyGeneratedModel {
 
 const CODEX_RESPONSES_API_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const GOOGLE_GEMINI_CLI_API_URL: &str = "https://cloudcode-pa.googleapis.com";
-const GOOGLE_ANTIGRAVITY_API_URL: &str = "https://daily-cloudcode-pa.sandbox.googleapis.com";
+// Antigravity uses the same production Cloud Code Assist host as Gemini CLI;
+// the daily sandbox host is not a stable production endpoint.
+const GOOGLE_ANTIGRAVITY_API_URL: &str = "https://cloudcode-pa.googleapis.com";
 
 static LEGACY_GENERATED_MODELS_CACHE: OnceLock<Vec<LegacyGeneratedModel>> = OnceLock::new();
 static UPSTREAM_PROVIDER_MODEL_IDS_CACHE: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();

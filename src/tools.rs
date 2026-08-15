@@ -5725,6 +5725,149 @@ fn bash_cancellation_details(
         "timeoutMs": timeout_ms,
     })
 }
+/// Resolved shell interpreter used to execute command strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedShell {
+    /// Path of the interpreter (bare names like `sh` resolve via PATH).
+    pub(crate) path: String,
+    /// True when the resolved interpreter is bash-family. Bash runs with `-lc`
+    /// so login profiles (e.g. Termux `~/.profile`) are sourced; other shells
+    /// run with plain `-c`.
+    pub(crate) is_bash: bool,
+}
+
+/// Termux userland bin dir. Host-specific path material stays inside the
+/// Android cfg — upstream and other platforms never see it.
+#[cfg(target_os = "android")]
+const TERMUX_USERLAND_BIN: &str = "/data/data/com.termux/files/usr/bin";
+
+/// Resolve the shell used for `bash` tool / RPC / auth-key command execution.
+///
+/// Resolution order (first usable candidate wins):
+///   1. `explicit` — caller-configured shell, used as given (no basename
+///      restriction: the user opted in to that interpreter).
+///   2. `$SHELL` — only when it is an executable file, not `/bin/false`, and
+///      its basename is a POSIX-sh-compatible interpreter
+///      (`bash`/`sh`/`dash`/`ash`/`ksh`/`mksh`/`pdksh`). Arbitrary shells
+///      (fish, zsh, tcsh, nushell, …) would misparse the POSIX `-c` scripts
+///      this resolver feeds, so they are skipped automatically.
+///   3. `$PREFIX/bin/bash` (Termux/Android).
+///   4. `/data/data/com.termux/files/usr/bin/bash` (Termux/Android).
+///   5. `/bin/bash`, `/usr/bin/bash`, `/usr/local/bin/bash` (upstream order).
+///   6. `$PREFIX/bin/sh` (Termux/Android).
+///   7. `sh` via PATH.
+///
+/// Non-Android builds keep the upstream candidates and flags; the Termux
+/// `$PREFIX` / `/data/data/...` entries are compiled out.
+pub(crate) fn resolve_shell(explicit: Option<&str>) -> ResolvedShell {
+    resolve_shell_with(
+        explicit,
+        |var| std::env::var(var).ok(),
+        is_usable_shell_file,
+    )
+}
+
+/// Testable core of [`resolve_shell`]; env lookups and file probes are injected.
+fn resolve_shell_with<F, P>(explicit: Option<&str>, env_lookup: F, probe: P) -> ResolvedShell
+where
+    F: Fn(&str) -> Option<String>,
+    P: Fn(&Path) -> bool,
+{
+    let path = match explicit {
+        Some(configured) => configured.to_string(),
+        None => {
+            let mut resolved: Option<String> = None;
+
+            // 2. `$SHELL`, only when executable, not `/bin/false`, and its
+            //    basename is a POSIX-sh-compatible interpreter. Arbitrary
+            //    shells (fish, zsh, tcsh, nushell, …) misparse the POSIX
+            //    `-c` script, so they never win automatic resolution — an
+            //    explicitly configured shell (step 1) is still honored.
+            #[cfg(unix)]
+            if let Some(shell) = env_lookup("SHELL") {
+                if !shell.ends_with("/bin/false")
+                    && probe(Path::new(&shell))
+                    && is_shell_basename_allowed(Path::new(&shell))
+                {
+                    resolved = Some(shell);
+                }
+            }
+
+            // 3-4. Termux bash (Android only).
+            #[cfg(target_os = "android")]
+            if resolved.is_none() {
+                if let Some(prefix) = env_lookup("PREFIX").filter(|p| !p.trim().is_empty()) {
+                    let bash = format!("{prefix}/bin/bash");
+                    if probe(Path::new(&bash)) {
+                        resolved = Some(bash);
+                    }
+                }
+                if resolved.is_none() {
+                    let termux_bash = format!("{TERMUX_USERLAND_BIN}/bash");
+                    if probe(Path::new(&termux_bash)) {
+                        resolved = Some(termux_bash);
+                    }
+                }
+            }
+
+            // 5. Standard bash locations (upstream order).
+            if resolved.is_none() {
+                for path in ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"] {
+                    if probe(Path::new(path)) {
+                        resolved = Some(path.to_string());
+                        break;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = env_lookup("PREFIX");
+
+            // 6. Termux sh (Android only).
+            #[cfg(target_os = "android")]
+            if resolved.is_none() {
+                if let Some(prefix) = env_lookup("PREFIX").filter(|p| !p.trim().is_empty()) {
+                    let sh = format!("{prefix}/bin/sh");
+                    if probe(Path::new(&sh)) {
+                        resolved = Some(sh);
+                    }
+                }
+            }
+
+            resolved.unwrap_or_else(|| "sh".to_string())
+        }
+    };
+    let is_bash = path.ends_with("bash");
+    ResolvedShell { path, is_bash }
+}
+
+/// Whether `path` is a usable interpreter: an executable regular file on Unix,
+/// a regular file elsewhere.
+#[cfg(unix)]
+fn is_usable_shell_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_usable_shell_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+/// Whether `path`'s basename is a POSIX-sh-compatible interpreter that can
+/// safely run the `-c` scripts this resolver feeds. Automatic `$SHELL`
+/// resolution is restricted to this set; an explicitly configured shell is
+/// honored as given, without this check.
+fn is_shell_basename_allowed(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    matches!(
+        name,
+        "bash" | "sh" | "dash" | "ash" | "ksh" | "mksh" | "pdksh"
+    )
+}
 
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn run_bash_command(
@@ -5756,19 +5899,16 @@ pub(crate) async fn run_bash_command(
         ));
     }
 
-    let shell = shell_path.unwrap_or_else(|| {
-        for path in ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"] {
-            if Path::new(path).exists() {
-                return path;
-            }
-        }
-        "sh"
-    });
+    let shell = resolve_shell(shell_path);
 
-    let mut cmd = command_with_default_sigpipe_in_dir(shell, cwd)
+    let mut cmd = command_with_default_sigpipe_in_dir(&shell.path, cwd)
         .map_err(|e| Error::tool("bash", format!("Failed to prepare shell: {e}")))?;
-    cmd.arg("-c")
-        .arg(&command)
+    if shell.is_bash {
+        cmd.arg("-lc");
+    } else {
+        cmd.arg("-c");
+    }
+    cmd.arg(&command)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -9861,7 +10001,7 @@ fn command_with_default_sigpipe_for_cwd(
     cwd: Option<&Path>,
 ) -> std::io::Result<Command> {
     let program = resolve_executable_for_shell_trampoline(program, cwd)?;
-    let mut command = Command::new("/bin/sh");
+    let mut command = Command::new(resolve_trampoline_sh());
     command
         .arg("-c")
         .arg(
@@ -9874,6 +10014,35 @@ fn command_with_default_sigpipe_for_cwd(
         .arg("pi-sigpipe-reset")
         .arg(program);
     Ok(command)
+}
+
+/// POSIX sh for the SIGPIPE-reset trampoline. Upstream hardcodes `/bin/sh`,
+/// which does not exist under Termux, so Android resolves through `$PREFIX`
+/// first and falls back to a PATH lookup; other platforms keep `/bin/sh`.
+#[cfg(unix)]
+fn resolve_trampoline_sh() -> String {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(prefix) = std::env::var("PREFIX")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+        {
+            let sh = format!("{prefix}/bin/sh");
+            if is_usable_shell_file(Path::new(&sh)) {
+                return sh;
+            }
+        }
+        let termux_sh = format!("{TERMUX_USERLAND_BIN}/sh");
+        if is_usable_shell_file(Path::new(&termux_sh)) {
+            return termux_sh;
+        }
+        // Termux always keeps `sh` on PATH.
+        "sh".to_string()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        "/bin/sh".to_string()
+    }
 }
 
 #[cfg(not(unix))]
@@ -10793,7 +10962,7 @@ impl Tool for HashlineEditTool {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use std::time::Duration;
 
     #[cfg(unix)]
@@ -10829,6 +10998,202 @@ mod tests {
                     self.path.display()
                 );
             }
+        }
+    }
+
+    mod shell_resolution {
+        use super::*;
+
+        fn env_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+            move |key| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_string())
+            }
+        }
+
+        fn probe_accepting(paths: &[&str]) -> impl Fn(&Path) -> bool {
+            move |path| paths.iter().any(|candidate| path == Path::new(candidate))
+        }
+
+        const NO_ENV_LOOKUP: fn(&str) -> Option<String> = |_| None;
+
+        fn no_probe(_: &Path) -> bool {
+            false
+        }
+
+        #[test]
+        fn explicit_shell_wins_over_env_and_filesystem() {
+            let resolved = resolve_shell_with(
+                Some("/opt/custom/shell"),
+                env_from(&[("SHELL", "/bin/bash")]),
+                probe_accepting(&["/bin/bash"]),
+            );
+            assert_eq!(resolved.path, "/opt/custom/shell");
+            assert!(!resolved.is_bash);
+
+            // A bash-named explicit shell is still flagged bash so callers pass -lc.
+            let bash = resolve_shell_with(Some("/opt/custom/bash"), NO_ENV_LOOKUP, no_probe);
+            assert!(bash.is_bash);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn she_shell_wins_over_standard_bash_when_executable() {
+            let resolved = resolve_shell_with(
+                None,
+                env_from(&[("SHELL", "/home/user/.local/bin/dash")]),
+                probe_accepting(&["/home/user/.local/bin/dash", "/bin/bash"]),
+            );
+            assert_eq!(resolved.path, "/home/user/.local/bin/dash");
+            assert!(!resolved.is_bash);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn she_shell_with_non_posix_basename_is_skipped() {
+            // fish/zsh/tcsh are executable but not POSIX-sh-compatible: the
+            // resolver must not feed them a POSIX `-c` script, so automatic
+            // resolution falls through to the standard bash candidates.
+            for shell in [
+                "/usr/bin/fish",
+                "/home/user/.local/bin/zsh",
+                "/bin/tcsh",
+                "/opt/nushell",
+            ] {
+                let resolved = resolve_shell_with(
+                    None,
+                    env_from(&[("SHELL", shell)]),
+                    probe_accepting(&[shell, "/bin/bash"]),
+                );
+                assert_eq!(
+                    resolved.path, "/bin/bash",
+                    "automatic $SHELL={shell} must be skipped (non-POSIX basename)"
+                );
+                assert!(resolved.is_bash);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn she_shell_bin_false_is_skipped() {
+            let resolved = resolve_shell_with(
+                None,
+                env_from(&[("SHELL", "/bin/false")]),
+                probe_accepting(&["/bin/false", "/bin/bash"]),
+            );
+            assert_eq!(resolved.path, "/bin/bash");
+            assert!(resolved.is_bash);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn she_shell_bin_false_alone_falls_back_to_sh() {
+            let resolved = resolve_shell_with(None, env_from(&[("SHELL", "/bin/false")]), no_probe);
+            assert_eq!(resolved.path, "sh");
+            assert!(!resolved.is_bash);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn she_shell_not_executable_is_skipped() {
+            let resolved = resolve_shell_with(
+                None,
+                env_from(&[("SHELL", "/nonexistent/shell")]),
+                probe_accepting(&["/bin/bash"]),
+            );
+            assert_eq!(resolved.path, "/bin/bash");
+            assert!(resolved.is_bash);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn standard_bash_paths_follow_upstream_order() {
+            // All three present: /bin/bash wins.
+            let resolved = resolve_shell_with(
+                None,
+                NO_ENV_LOOKUP,
+                probe_accepting(&["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"]),
+            );
+            assert_eq!(resolved.path, "/bin/bash");
+            assert!(resolved.is_bash);
+
+            // Only the last standard path exists.
+            let resolved = resolve_shell_with(
+                None,
+                NO_ENV_LOOKUP,
+                probe_accepting(&["/usr/local/bin/bash"]),
+            );
+            assert_eq!(resolved.path, "/usr/local/bin/bash");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn falls_back_to_sh_when_no_candidate_exists() {
+            let resolved = resolve_shell_with(None, NO_ENV_LOOKUP, no_probe);
+            assert_eq!(resolved.path, "sh");
+            assert!(!resolved.is_bash);
+        }
+
+        #[cfg(target_os = "android")]
+        #[test]
+        fn she_shell_preferred_over_termux_bash() {
+            let resolved = resolve_shell_with(
+                None,
+                env_from(&[("SHELL", "/custom/bin/dash"), ("PREFIX", "/custom/prefix")]),
+                probe_accepting(&["/custom/bin/dash", "/custom/prefix/bin/bash"]),
+            );
+            assert_eq!(resolved.path, "/custom/bin/dash");
+            assert!(!resolved.is_bash);
+        }
+
+        #[cfg(target_os = "android")]
+        #[test]
+        fn termux_prefix_bash_preferred_over_literal_termux_path() {
+            let resolved = resolve_shell_with(
+                None,
+                env_from(&[("PREFIX", "/custom/prefix")]),
+                probe_accepting(&[
+                    "/custom/prefix/bin/bash",
+                    "/data/data/com.termux/files/usr/bin/bash",
+                ]),
+            );
+            assert_eq!(resolved.path, "/custom/prefix/bin/bash");
+            assert!(resolved.is_bash);
+        }
+
+        #[cfg(target_os = "android")]
+        #[test]
+        fn termux_literal_bash_used_when_prefix_unset() {
+            let resolved = resolve_shell_with(
+                None,
+                NO_ENV_LOOKUP,
+                probe_accepting(&["/data/data/com.termux/files/usr/bin/bash"]),
+            );
+            assert_eq!(resolved.path, "/data/data/com.termux/files/usr/bin/bash");
+            assert!(resolved.is_bash);
+        }
+
+        #[cfg(target_os = "android")]
+        #[test]
+        fn prefix_sh_used_only_after_standard_bash_paths() {
+            // No bash anywhere; only $PREFIX/bin/sh exists.
+            let resolved = resolve_shell_with(
+                None,
+                env_from(&[("PREFIX", "/custom/prefix")]),
+                probe_accepting(&["/custom/prefix/bin/sh"]),
+            );
+            assert_eq!(resolved.path, "/custom/prefix/bin/sh");
+            assert!(!resolved.is_bash);
+
+            // A standard bash path beats $PREFIX/bin/sh.
+            let resolved = resolve_shell_with(
+                None,
+                env_from(&[("PREFIX", "/custom/prefix")]),
+                probe_accepting(&["/custom/prefix/bin/sh", "/usr/bin/bash"]),
+            );
+            assert_eq!(resolved.path, "/usr/bin/bash");
         }
     }
 
@@ -12963,7 +13328,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn test_read_to_end_capped_and_drain_preserves_writer_exit_status() {
         let mut child = std::process::Command::new("dd")
@@ -14263,7 +14628,7 @@ mod tests {
         });
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn test_bash_timeout_kills_process_tree() {
         asupersync::test_utils::run_test(|| async {
@@ -14296,7 +14661,7 @@ mod tests {
         });
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn test_bash_cancelled_context_kills_process_tree() {
         asupersync::test_utils::run_test(|| async {

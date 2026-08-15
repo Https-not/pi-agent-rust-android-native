@@ -204,7 +204,6 @@ glamour = { package = "charmed-glamour", version = "0.2.0", optional = true }
 # interactive render code, so they are gated with the rest of the TUI stack.
 unicode-width = { version = "0.2", optional = true }
 textwrap = { version = "0.16", optional = true }
-arboard = { version = "3.6.1", optional = true }
 
 # Filesystem
 dirs = "6"
@@ -336,6 +335,25 @@ rquickjs = { version = "0.12.2", features = ["futures", "loader", "bindgen"] }
 [target.'cfg(target_os = "android")'.dependencies]
 rquickjs = { version = "0.12.2", features = ["futures", "loader", "bindgen"] }
 
+# Clipboard (arboard) is NOT buildable on Android: arboard has no Android
+# backend (upstream issue 1Password/arboard#56) and fails to compile for the
+# aarch64-linux-android / armv7-linux-androideabi / x86_64-linux-android
+# targets. Keeping the dependency out of the Android target graph means
+# enabling `clipboard` on Android fails loudly at compile time (the
+# `use arboard::…` sites in src/ cannot resolve) instead of silently
+# no-op'ing. The Android CI matrix (`.github/workflows/android.yml`) therefore
+# builds `default`, `default + image-resize`, and `default + wasm-host` only;
+# `clipboard` and `full` (which includes `clipboard`) must not be enabled when
+# building for Android. See docs/android-feature-matrix.md.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = { version = "3.6.1", optional = true }
+
+# Android (Termux) feature policy: the CI matrix in
+# `.github/workflows/android.yml` builds exactly three feature sets —
+# `default`, `default + image-resize`, `default + wasm-host`. `clipboard` and
+# `full` are unsupported on Android (arboard has no Android backend; see the
+# target-specific dependency tables above/below). `wasm-host` is compile-only
+# until an on-device W^X probe passes. See docs/android-feature-matrix.md.
 [features]
 default = ["sqlite-sessions", "tui"]
 full = [
@@ -362,6 +380,10 @@ tui = [
     "dep:textwrap",
 ]
 image-resize = ["image"]
+# Android: do NOT enable `clipboard` (or `full`, which includes it) when
+# building for target_os = "android" — arboard is excluded from the Android
+# dependency graph, so the build fails explicitly rather than silently
+# dropping the feature. See docs/android-feature-matrix.md.
 clipboard = ["dep:arboard"]
 wasm-host = ["dep:wasmtime"]
 sqlite-sessions = []

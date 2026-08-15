@@ -69,11 +69,6 @@ const GOOGLE_ANTIGRAVITY_OAUTH_SCOPES: &str = "https://www.googleapis.com/auth/c
 const GOOGLE_ANTIGRAVITY_OAUTH_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 // ubs:ignore public OAuth endpoint metadata, not credential material.
 const GOOGLE_ANTIGRAVITY_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const GOOGLE_ANTIGRAVITY_DEFAULT_PROJECT_ID: &str = "rising-fact-p41fc";
-const GOOGLE_ANTIGRAVITY_PROJECT_DISCOVERY_ENDPOINTS: [&str; 2] = [
-    "https://cloudcode-pa.googleapis.com",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com",
-];
 
 /// Internal marker used to preserve OAuth-vs-API-key lane information when
 /// passing Anthropic credentials through provider-agnostic key plumbing.
@@ -231,12 +226,6 @@ fn google_antigravity_oauth_redirect_uri() -> String {
     oauth_param(
         "PI_GOOGLE_ANTIGRAVITY_OAUTH_REDIRECT_URI",
         GOOGLE_ANTIGRAVITY_OAUTH_REDIRECT_URI,
-    )
-}
-fn google_antigravity_default_project_id() -> String {
-    oauth_param(
-        "PI_GOOGLE_ANTIGRAVITY_PROJECT_ID",
-        GOOGLE_ANTIGRAVITY_DEFAULT_PROJECT_ID,
     )
 }
 
@@ -1954,12 +1943,9 @@ fn build_api_key_command_shell(command: &str) -> std::process::Command {
 
     #[cfg(not(windows))]
     {
-        let shell_path = ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"]
-            .into_iter()
-            .find(|path| Path::new(path).exists())
-            .unwrap_or("sh");
-        let mut shell = std::process::Command::new(shell_path); // ubs:ignore fixed local shell allowlist selected above, not user-controlled executable input.
-        if shell_path.ends_with("bash") {
+        let resolved = crate::tools::resolve_shell(None);
+        let mut shell = std::process::Command::new(&resolved.path); // ubs:ignore fixed local shell allowlist selected above, not user-controlled executable input.
+        if resolved.is_bash {
             shell.arg("-lc");
         } else {
             shell.arg("-c");
@@ -2033,8 +2019,8 @@ fn resolve_external_provider_api_key(provider: &str) -> Option<String> {
         }
         "google-antigravity" => {
             let project =
-                google_project_id_from_env().unwrap_or_else(google_antigravity_default_project_id);
-            read_external_gemini_access_payload(Some(project.as_str()))
+                google_project_id_from_env().or_else(google_project_id_from_gcloud_config);
+            read_external_gemini_access_payload(project.as_deref())
         }
         "kimi-for-coding" => read_external_kimi_code_access_token(),
         _ => None,
@@ -2064,8 +2050,8 @@ pub fn external_setup_source(provider: &str) -> Option<&'static str> {
         }
         "google-antigravity" => {
             let project =
-                google_project_id_from_env().unwrap_or_else(google_antigravity_default_project_id);
-            if read_external_gemini_access_payload(Some(project.as_str())).is_some() {
+                google_project_id_from_env().or_else(google_project_id_from_gcloud_config);
+            if read_external_gemini_access_payload(project.as_deref()).is_some() {
                 Some("Gemini CLI (~/.gemini/oauth_creds.json)")
             } else {
                 None
@@ -4265,6 +4251,185 @@ pub fn start_oauth_callback_server_random_port() -> Result<(OAuthCallbackServer,
     ))
 }
 
+// ── Android browser opener ─────────────────────────────────────
+//
+// Android (Termux) has no desktop default-browser concept equivalent to
+// xdg-open. `termux-open-url` hands a URL to the Android intent resolver.
+// Use it when it is present on PATH and fall back to the printed URL plus
+// manual paste everywhere else. The helper is deliberately non-fatal:
+// any failure (command absent, spawn error) returns `false` and the caller
+// keeps the explicit URL prompt, preserving the pre-existing UX.
+
+/// Best-effort hand-off of an authorization URL to the Android browser.
+///
+/// Returns `true` only when a `termux-open-url` executable was found on
+/// `PATH` and could be spawned with `url` as a single argument. The
+/// caller MUST still print the URL and keep the manual fallback: a
+/// spawned opener can fail after exec (e.g. no browser installed), and
+/// on non-Android builds this is a no-op that returns `false`.
+#[cfg(target_os = "android")]
+pub(crate) fn try_open_browser(url: &str) -> bool {
+    if !termux_open_url_available() {
+        return false;
+    }
+    let mut command = build_termux_open_url_command(url);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command.spawn().is_ok()
+}
+
+/// Non-Android builds never spawn anything: behavior is unchanged.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn try_open_browser(_url: &str) -> bool {
+    false
+}
+
+/// `true` when `termux-open-url` is resolvable on the current `PATH`.
+#[cfg(target_os = "android")]
+fn termux_open_url_available() -> bool {
+    termux_open_url_available_on_path(std::env::var_os("PATH").as_deref())
+}
+
+/// PATH-injectable form of [`termux_open_url_available`] so tests can
+/// exercise detection without mutating the process environment.
+#[cfg(any(target_os = "android", test))]
+fn termux_open_url_available_on_path(path: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    find_executable_on_path("termux-open-url", path).is_some()
+}
+
+/// Resolve `program` against a `PATH`-style string (`:`-separated on Unix,
+/// `;` on Windows), returning the first candidate that is a file and, on
+/// Unix, has at least one execute bit set.
+#[cfg(any(target_os = "android", test))]
+fn find_executable_on_path(program: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path).find_map(|dir| {
+        let candidate = dir.join(program);
+        if !candidate.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let executable = candidate
+                .metadata()
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
+            executable.then_some(candidate)
+        }
+        #[cfg(not(unix))]
+        {
+            Some(candidate)
+        }
+    })
+}
+
+/// Build the `termux-open-url` invocation without a shell: the URL is
+/// passed as a single argv element via [`std::process::Command::arg`],
+/// so no shell quoting or escaping is applied and the URL cannot inject
+/// additional arguments. This keeps the authorization URL (which embeds
+/// PKCE query parameters) safe to hand to the opener.
+#[cfg(any(target_os = "android", test))]
+fn build_termux_open_url_command(url: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("termux-open-url");
+    command.arg(url);
+    command
+}
+
+#[cfg(test)]
+mod android_browser_opener_tests {
+    use super::*;
+
+    #[test]
+    fn open_url_command_passes_url_as_single_verbatim_argument() {
+        let url = "https://auth.example.com/oauth/authorize?client_id=abc&scope=a%20b#frag";
+        let command = build_termux_open_url_command(url);
+        assert_eq!(command.get_program(), "termux-open-url");
+        let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
+        assert_eq!(args, [std::ffi::OsStr::new(url)]);
+    }
+
+    #[test]
+    fn open_url_command_keeps_shell_metacharacters_as_data() {
+        // A URL containing shell metacharacters must remain a single,
+        // literal argument — never re-parsed by a shell.
+        let url = "https://example.com/a?b=$(rm -rf /)&c=`touch pwned`;d='x'";
+        let command = build_termux_open_url_command(url);
+        let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
+        assert_eq!(args, [std::ffi::OsStr::new(url)]);
+    }
+
+    #[test]
+    fn availability_true_when_executable_on_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("termux-open-url");
+        std::fs::write(&bin, "#!/bin/sh\n").expect("write fake opener");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+                .expect("make executable");
+        }
+        let path = std::env::join_paths([dir.path()]).expect("join path");
+        assert!(termux_open_url_available_on_path(Some(&path)));
+    }
+
+    #[test]
+    fn availability_false_when_absent_from_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = std::env::join_paths([dir.path()]).expect("join path");
+        assert!(!termux_open_url_available_on_path(Some(&path)));
+    }
+
+    #[test]
+    fn availability_false_when_path_unset() {
+        assert!(!termux_open_url_available_on_path(None));
+    }
+
+    #[test]
+    fn availability_false_when_path_empty() {
+        assert!(!termux_open_url_available_on_path(Some(
+            std::ffi::OsStr::new("")
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn availability_false_when_file_not_executable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("termux-open-url");
+        std::fs::write(&bin, "#!/bin/sh\n").expect("write fake opener");
+        // File exists but has no execute bits: must not be selected.
+        let path = std::env::join_paths([dir.path()]).expect("join path");
+        assert!(!termux_open_url_available_on_path(Some(&path)));
+    }
+
+    #[test]
+    fn availability_prefers_first_matching_path_entry() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let bin_a = dir_a.path().join("termux-open-url");
+        std::fs::write(&bin_a, "#!/bin/sh\n").expect("write fake opener a");
+        let bin_b = dir_b.path().join("termux-open-url");
+        std::fs::write(&bin_b, "#!/bin/sh\n").expect("write fake opener b");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for bin in [&bin_a, &bin_b] {
+                std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755))
+                    .expect("make executable");
+            }
+        }
+        let path = std::env::join_paths([dir_a.path(), dir_b.path()]).expect("join path");
+        let resolved = find_executable_on_path("termux-open-url", &path).expect("resolved");
+        assert_eq!(resolved, bin_a);
+    }
+}
+
 // ── Device Flow (RFC 8628) ──────────────────────────────────────
 
 /// Response from the device authorization endpoint (RFC 8628 section 3.2).
@@ -4976,6 +5141,29 @@ async fn discover_google_antigravity_project_id(
     client: &crate::http::client::Client,
     access_token: &str,
 ) -> Result<String> {
+    discover_google_antigravity_project_id_with_endpoint(
+        client,
+        GOOGLE_GEMINI_CLI_CODE_ASSIST_ENDPOINT,
+        access_token,
+    )
+    .await
+}
+
+/// Query the production Cloud Code Assist endpoint for the OAuth account's
+/// Antigravity project.
+///
+/// Antigravity shares the Gemini CLI production host
+/// (`cloudcode-pa.googleapis.com`); the daily sandbox host is not a stable
+/// provider endpoint and must never be used for production traffic.
+///
+/// Fails closed: when discovery is unavailable (network failure, non-2xx, or
+/// a response without a project id) the login fails instead of silently
+/// binding the token to a hardcoded fallback project.
+async fn discover_google_antigravity_project_id_with_endpoint(
+    client: &crate::http::client::Client,
+    endpoint: &str,
+    access_token: &str,
+) -> Result<String> {
     let platform_upper = crate::platform::os_name().to_ascii_uppercase();
     let payload = serde_json::json!({
         "metadata": {
@@ -4985,32 +5173,31 @@ async fn discover_google_antigravity_project_id(
         }
     });
 
-    for endpoint in GOOGLE_ANTIGRAVITY_PROJECT_DISCOVERY_ENDPOINTS {
-        let request = client
-            .post(&format!("{endpoint}/v1internal:loadCodeAssist"))
-            .header("Authorization", format!("Bearer {access_token}"))
-            .header("Content-Type", "application/json")
-            .json(&payload)?;
+    let request = client
+        .post(&format!("{endpoint}/v1internal:loadCodeAssist"))
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("Content-Type", "application/json")
+        .json(&payload)?;
 
-        let Ok(response) = Box::pin(request.send()).await else {
-            continue;
-        };
-        let status = response.status();
-        if !(200..300).contains(&status) {
-            continue;
-        }
-        let text = response
-            .text_limited(MAX_OAUTH_RESPONSE_BYTES)
-            .await
-            .unwrap_or_default();
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-            && let Some(project_id) = parse_code_assist_project_id(&value)
-        {
-            return Ok(project_id);
-        }
+    let response = Box::pin(request.send())
+        .await
+        .map_err(|e| Error::auth(format!("Google Antigravity project discovery failed: {e}")))?;
+    let status = response.status();
+    let text = response
+        .text_limited(MAX_OAUTH_RESPONSE_BYTES)
+        .await
+        .unwrap_or_default();
+
+    if (200..300).contains(&status)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(project_id) = parse_code_assist_project_id(&value)
+    {
+        return Ok(project_id);
     }
 
-    Ok(google_antigravity_default_project_id())
+    Err(Error::auth(
+        "Google Antigravity project discovery failed: no project returned by the Cloud Code endpoint. Check your network connection and retry /login google-antigravity.".to_string(),
+    ))
 }
 
 fn parse_code_assist_project_id(value: &serde_json::Value) -> Option<String> {
@@ -6366,6 +6553,93 @@ mod tests {
         });
 
         assert_eq!(project.as_deref(), Some("my-proj"));
+    }
+
+    #[test]
+    fn test_parse_code_assist_project_id_handles_null_and_missing() {
+        assert_eq!(parse_code_assist_project_id(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_code_assist_project_id(&serde_json::json!({"cloudaicompanionProject": null})),
+            None
+        );
+        assert_eq!(
+            parse_code_assist_project_id(&serde_json::json!({"cloudaicompanionProject": "  "})),
+            None
+        );
+    }
+
+    #[test]
+    fn test_parse_code_assist_project_id_accepts_string_and_nested_id() {
+        assert_eq!(
+            parse_code_assist_project_id(&serde_json::json!({
+                "cloudaicompanionProject": "antigravity-proj-1"
+            }))
+            .as_deref(),
+            Some("antigravity-proj-1")
+        );
+        assert_eq!(
+            parse_code_assist_project_id(&serde_json::json!({
+                "cloudaicompanionProject": {"id": "nested-proj"}
+            }))
+            .as_deref(),
+            Some("nested-proj")
+        );
+    }
+
+    #[test]
+    fn test_discover_google_antigravity_project_id_succeeds_via_production_endpoint() {
+        let server =
+            spawn_oauth_host_server(200, r#"{"cloudaicompanionProject":"antigravity-proj-1"}"#);
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread().build();
+        rt.expect("runtime").block_on(async {
+            let client = crate::http::client::Client::new();
+            let project = discover_google_antigravity_project_id_with_endpoint(
+                &client,
+                &server,
+                "test-token",
+            )
+            .await
+            .expect("discovery should succeed");
+            assert_eq!(project, "antigravity-proj-1");
+        });
+    }
+
+    #[test]
+    fn test_discover_google_antigravity_project_id_fails_closed_on_server_error() {
+        let server = spawn_oauth_host_server(500, "boom");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread().build();
+        rt.expect("runtime").block_on(async {
+            let client = crate::http::client::Client::new();
+            let err = discover_google_antigravity_project_id_with_endpoint(
+                &client,
+                &server,
+                "test-token",
+            )
+            .await
+            .expect_err("discovery must fail closed on server error");
+            assert!(err.to_string().contains("discovery failed"), "{err}");
+        });
+    }
+
+    #[test]
+    fn test_discover_google_antigravity_project_id_fails_closed_on_null_project() {
+        let server = spawn_oauth_host_server(200, r#"{"cloudaicompanionProject": null}"#);
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread().build();
+        rt.expect("runtime").block_on(async {
+            let client = crate::http::client::Client::new();
+            discover_google_antigravity_project_id_with_endpoint(&client, &server, "test-token")
+                .await
+                .expect_err("discovery must fail closed when no project is returned");
+        });
+    }
+
+    #[test]
+    fn test_antigravity_discovery_uses_production_cloud_code_host() {
+        assert_eq!(
+            GOOGLE_GEMINI_CLI_CODE_ASSIST_ENDPOINT,
+            "https://cloudcode-pa.googleapis.com"
+        );
+        assert!(!GOOGLE_GEMINI_CLI_CODE_ASSIST_ENDPOINT.contains("sandbox"));
     }
 
     #[test]

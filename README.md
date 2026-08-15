@@ -1976,9 +1976,12 @@ strip = true         # Remove symbol tables
 Binary size is explicitly budgeted in CI via `binary_size_release`, with a target
 threshold of `22.0 MiB` (the harness computes bytes / 1024 / 1024). A fresh
 `v0.2.0` release measurement is required before reporting the achieved size.
-Default release builds keep heavyweight extras opt-in; use `--features full`
-when you need the image, clipboard, wasm, jemalloc, and syntax-highlighting
-extras in one build.
+Default release builds keep heavyweight extras opt-in. On Android/Termux,
+`clipboard` and `full` are unsupported because `arboard` has no Android backend;
+use the built-in Termux:API text adapter instead. `wasm-host` is compile-only
+until its on-device W^X probe passes. See `docs/android-feature-matrix.md` before
+choosing feature flags. On other targets, use `--features full` when you need
+the image, clipboard, wasm, jemalloc, and syntax-highlighting extras in one build.
 
 ### Benchmark Evidence vs Shipping Artifacts
 
@@ -2407,6 +2410,10 @@ its JSONL output (`allocator_requested`, `allocator_effective`,
 If `jemalloc` is requested but unavailable for the current build, the run fails
 closed to the compiled allocator and includes a fallback reason in artifacts.
 
+On Android/Termux, `jemalloc` is intentionally not a fallback: enabling the
+feature fails at compile time, and `system`/`auto` use the platform allocator
+without attempting a jemalloc build.
+
 ### Memory Usage
 
 Rust's ownership model avoids a garbage-collected application runtime. Current
@@ -2783,19 +2790,23 @@ visible instead of being promoted to green validation evidence.
 
 ### Cargo Feature Defaults
 
-Default builds enable `sqlite-sessions` only. The `sqlite-sessions` feature is
-therefore on for normal `cargo build`, `cargo test`, release, and installer
-builds; JSONL remains the default session store unless configuration selects
-SQLite storage. Heavyweight extras (`image-resize`, `jemalloc`, `clipboard`,
-`wasm-host`, and syntax highlighting) are opt-in so the default release binary
-stays under the size budget. To build all optional user-facing extras, use:
+Default builds enable `sqlite-sessions` and `tui`. These features are therefore
+on for normal `cargo build`, `cargo test`, release, and installer builds; JSONL
+remains the default session store unless configuration selects SQLite storage.
 
+Heavyweight extras (`image-resize`, `jemalloc`, `clipboard`, `wasm-host`, and
+syntax highlighting) are opt-in. On Android/Termux, `jemalloc`, `clipboard`,
+and `full` are unsupported and fail explicitly at compile time; `wasm-host`
+remains compile-only until device verification. See
+`docs/android-feature-matrix.md`. On supported desktop targets, use:
 ```bash
 ./scripts/cargo_headroom.sh build --features full
 ```
 
 To build a smaller custom subset without SQLite session backend support, use
-`--no-default-features` and explicitly re-enable only the features you need:
+`--no-default-features` and explicitly re-enable only the features you need.
+The following `clipboard` example is for supported desktop targets; Android
+must use the Termux:API adapter and must not enable `clipboard` or `full`:
 
 ```bash
 ./scripts/cargo_headroom.sh build --no-default-features --features clipboard

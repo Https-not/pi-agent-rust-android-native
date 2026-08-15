@@ -6462,6 +6462,13 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
                 ));
             }
 
+            // Android: hand the authorization URL to the system browser
+            // via `termux-open-url` when available. The URL printed above
+            // remains the guaranteed fallback; a failed spawn is non-fatal.
+            if pi::auth::try_open_browser(&start.url) {
+                console.print_markup("Opening in browser…\n");
+            }
+
             // Race between the callback server (browser redirect) and manual paste.
             let code_input = if let Some(server) = callback_server {
                 // Use a background thread to wait for the callback so we can
@@ -6551,6 +6558,12 @@ If prompted, enter this code: {}\n\
 Code expires in {} seconds.\n",
                 device.user_code, device.expires_in
             ));
+
+            // Android: open the verification URL in the system browser when
+            // possible; the printed URL and code remain the fallback.
+            if pi::auth::try_open_browser(&verification_url) {
+                console.print_markup("Opening in browser…\n");
+            }
 
             let start = std::time::Instant::now();
             loop {

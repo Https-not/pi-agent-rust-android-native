@@ -1338,7 +1338,7 @@ impl PackageManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
-            .map_err(|e| Error::tool("npm", format!("Failed to spawn npm: {e}")))?;
+            .map_err(|e| spawn_error("npm", &e, running_in_termux()))?;
 
         if !output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3922,7 +3922,7 @@ where
 
     let output = cmd
         .output()
-        .map_err(|e| Error::tool(program, format!("Failed to spawn {program}: {e}")))?;
+        .map_err(|e| spawn_error(program, &e, running_in_termux()))?;
 
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3959,7 +3959,7 @@ where
 
     let output = cmd
         .output()
-        .map_err(|e| Error::tool(program, format!("Failed to spawn {program}: {e}")))?;
+        .map_err(|e| spawn_error(program, &e, running_in_termux()))?;
 
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3978,6 +3978,36 @@ where
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Detect a Termux (Android) runtime.
+///
+/// Termux exports `TERMUX_VERSION` and `PREFIX` (typically
+/// `/data/data/com.termux/files/usr`); the Android target is also a strong
+/// signal. The runtime checks keep the hint correct even when a
+/// desktop-built (`linux`) binary is copied onto a Termux device.
+fn running_in_termux() -> bool {
+    if cfg!(target_os = "android") {
+        return true;
+    }
+    std::env::var("TERMUX_VERSION").is_ok()
+        || std::env::var("PREFIX").is_ok_and(|prefix| prefix.starts_with("/data/data/com.termux"))
+}
+
+/// Build a spawn-failure error for `program`, appending an actionable
+/// Termux install hint when the missing program is `npm` (Node.js).
+///
+/// `termux` is passed in so the hint path is unit-testable without mutating
+/// process env. Non-npm programs and non-`NotFound` failures keep the plain
+/// message, so diagnostics never change package behavior.
+fn spawn_error(program: &str, err: &std::io::Error, termux: bool) -> Error {
+    let mut msg = format!("Failed to spawn {program}: {err}");
+    if program == "npm" && err.kind() == std::io::ErrorKind::NotFound && termux {
+        msg.push_str(
+            "\n\nnpm (Node.js) is not installed. On Termux (Android), install it with:\n  pkg install nodejs\nThen re-run the package command.",
+        );
+    }
+    Error::tool(program, msg)
 }
 
 const fn scope_label(scope: PackageScope) -> &'static str {
@@ -6276,6 +6306,41 @@ mod tests {
 
         let c = temporary_dir("npm", Some("foo"));
         assert_ne!(a, c, "different suffix should produce different path");
+    }
+
+    // ======================================================================
+    // spawn_error (Termux npm diagnostics)
+    // ======================================================================
+
+    #[test]
+    fn spawn_error_npm_missing_on_termux_appends_hint() {
+        let err = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        let message = spawn_error("npm", &err, true).to_string();
+        assert!(message.contains("Failed to spawn npm"), "{message}");
+        assert!(message.contains("pkg install nodejs"), "{message}");
+    }
+
+    #[test]
+    fn spawn_error_npm_missing_off_termux_keeps_plain_message() {
+        let err = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        let message = spawn_error("npm", &err, false).to_string();
+        assert!(message.contains("Failed to spawn npm"), "{message}");
+        assert!(!message.contains("pkg install nodejs"), "{message}");
+    }
+
+    #[test]
+    fn spawn_error_non_npm_program_gets_no_hint_even_on_termux() {
+        let err = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        let message = spawn_error("git", &err, true).to_string();
+        assert!(message.contains("Failed to spawn git"), "{message}");
+        assert!(!message.contains("pkg install nodejs"), "{message}");
+    }
+
+    #[test]
+    fn spawn_error_non_notfound_npm_failure_gets_no_hint() {
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let message = spawn_error("npm", &err, true).to_string();
+        assert!(!message.contains("pkg install nodejs"), "{message}");
     }
 
     #[test]

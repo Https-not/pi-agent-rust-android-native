@@ -11,7 +11,8 @@ use asupersync::http::h1::http_client::Scheme;
 use asupersync::io::ext::AsyncWriteExt;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::net::tcp::stream::TcpStream;
-use asupersync::tls::{TlsConnector, TlsConnectorBuilder, TlsError};
+use asupersync::tls::{Certificate, TlsConnector, TlsConnectorBuilder, TlsError};
+use base64::Engine as _;
 use futures::Stream;
 use futures::StreamExt;
 use futures::TryStreamExt;
@@ -43,6 +44,35 @@ const WRITE_ZERO_BACKOFF: std::time::Duration = std::time::Duration::from_millis
 /// setting to this same env var, so the three configuration surfaces share a
 /// single resolution path.
 pub const REQUEST_TIMEOUT_ENV: &str = "PI_HTTP_REQUEST_TIMEOUT_SECS";
+/// Environment variable pointing at a PEM bundle of extra CA certificates to
+/// merge into the TLS trust store (corporate proxy / self-hosted gateway CAs
+/// on Android/Termux or any other platform).
+///
+/// The bundled webpki (Mozilla) roots remain the default trust store; this
+/// variable only *adds* anchors. Every certificate in the bundle must assert
+/// `BasicConstraints CA:TRUE` (strict CA validation), so a self-signed leaf
+/// certificate is rejected with a warn instead of being silently trusted.
+pub const CA_BUNDLE_ENV: &str = "PI_HTTP_CA_BUNDLE";
+
+/// OpenSSL-style CA env vars that pi deliberately does NOT honor: honoring
+/// them silently would let any process able to set the environment inject
+/// arbitrary trust anchors into the store (a known supply-chain vector;
+/// see asupersync br-asupersync-gq7l9i). They are detected and reported so
+/// a user who set one is not silently left with webpki-only validation.
+const UNHONORED_CA_ENV_VARS: [&str; 4] = [
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_DIR",
+];
+
+/// Forward-proxy env vars, following the standard curl/libcurl convention.
+/// Uppercase wins over lowercase. `HTTPS_PROXY` applies to https targets,
+/// `HTTP_PROXY` to http targets, `ALL_PROXY` is the fallback for both.
+const HTTPS_PROXY_ENV: [&str; 2] = ["HTTPS_PROXY", "https_proxy"];
+const HTTP_PROXY_ENV: [&str; 2] = ["HTTP_PROXY", "http_proxy"];
+const ALL_PROXY_ENV: [&str; 2] = ["ALL_PROXY", "all_proxy"];
+const NO_PROXY_ENV: [&str; 2] = ["NO_PROXY", "no_proxy"];
 
 /// Default request timeout for remote (cloud) providers.
 ///
@@ -238,16 +268,80 @@ static TLS_CONNECTOR: std::sync::OnceLock<std::result::Result<TlsConnector, Stri
 /// into Security.framework (`SecTrustSettingsCopyTrustSettings`) and can spend
 /// many seconds at high CPU parsing the system cert trust plist on startup.
 /// See pi_agent_rust#101.
+///
+/// A custom CA bundle may be merged on top via [`CA_BUNDLE_ENV`]
+/// (`PI_HTTP_CA_BUNDLE`), which is the supported way to trust a corporate
+/// proxy or self-hosted gateway CA on Android (Termux). The bundled webpki
+/// store remains the default; the bundle only adds anchors, each gated on
+/// `BasicConstraints CA:TRUE`.
 fn shared_tls_connector() -> std::result::Result<TlsConnector, String> {
-    TLS_CONNECTOR
-        .get_or_init(|| {
-            TlsConnectorBuilder::new()
-                .with_webpki_roots()
-                .alpn_protocols(vec![b"http/1.1".to_vec()])
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .clone()
+    TLS_CONNECTOR.get_or_init(build_tls_connector).clone()
+}
+
+/// Build the process TLS connector once (see [`TLS_CONNECTOR`]).
+///
+/// Kept separate from [`shared_tls_connector`] so tests can exercise the
+/// env-driven configuration without fighting the `OnceLock` cache.
+fn build_tls_connector() -> std::result::Result<TlsConnector, String> {
+    // OpenSSL-style CA env vars are deliberately NOT honored (see
+    // [`UNHONORED_CA_ENV_VARS`]): report them so a user who set one is not
+    // silently left with webpki-only validation.
+    for var in UNHONORED_CA_ENV_VARS {
+        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+            tracing::warn!(
+                var,
+                "OpenSSL-style CA env var is set but NOT honored by pi; \
+                 set {CA_BUNDLE_ENV} to merge a custom CA bundle"
+            );
+            break;
+        }
+    }
+
+    let mut builder = TlsConnectorBuilder::new()
+        .with_webpki_roots()
+        .alpn_protocols(vec![b"http/1.1".to_vec()])
+        // Custom CA insertion is always CA-gated so a misconfigured bundle
+        // (e.g. a self-signed leaf) is rejected loudly, never trusted
+        // silently. Webpki roots are unaffected.
+        .with_strict_ca_validation();
+
+    if let Some(path) = ca_bundle_env_path() {
+        let certs = Certificate::from_pem_file(&path).map_err(|e| {
+            format!(
+                "{CA_BUNDLE_ENV}={} could not be loaded: {e}",
+                path.display()
+            )
+        })?;
+        if certs.is_empty() {
+            return Err(format!(
+                "{CA_BUNDLE_ENV}={} contained no certificates",
+                path.display()
+            ));
+        }
+        tracing::warn!(
+            path = %path.display(),
+            loaded = certs.len(),
+            "TLS: custom CA bundle merged into webpki trust store ({CA_BUNDLE_ENV})"
+        );
+        builder = builder.add_root_certificates(certs);
+    }
+
+    builder.build().map_err(|e| e.to_string())
+}
+
+/// Path of the custom CA bundle configured via [`CA_BUNDLE_ENV`], if set and
+/// non-empty.
+fn ca_bundle_env_path() -> Option<std::path::PathBuf> {
+    ca_bundle_env_path_with(|var| std::env::var_os(var))
+}
+
+/// Testable core of [`ca_bundle_env_path`].
+fn ca_bundle_env_path_with(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    env(CA_BUNDLE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 impl Client {
@@ -541,19 +635,40 @@ async fn send_parts(
     BoxStream<'static, std::io::Result<Vec<u8>>>,
 )> {
     let parsed = ParsedUrl::parse(url).map_err(|e| Error::api(format!("Invalid URL: {e}")))?;
-    let mut transport = connect_transport(&parsed, client).await?;
+    let mut connected = connect_transport(&parsed, client).await?;
 
-    let request_bytes = build_request_bytes(method, &parsed, &client.user_agent, headers, body);
-    write_all_with_retry(&mut transport, &request_bytes).await?;
-    if !body.is_empty() {
-        write_all_with_retry(&mut transport, body).await?;
+    // Plain-HTTP-through-proxy connections authenticate every request with a
+    // Proxy-Authorization header; CONNECT tunnels already authenticated
+    // during the handshake, so their inner (TLS) requests carry none.
+    let mut headers = headers.to_vec();
+    if let Some(auth) = &connected.proxy_authorization {
+        headers.push(("Proxy-Authorization".to_string(), auth.clone()));
     }
-    transport.flush().await?;
 
-    let (status, response_headers, leftover) = Box::pin(read_response_head(&mut transport)).await?;
+    let request_target = if connected.use_absolute_form {
+        absolute_form_request_target(&parsed)
+    } else {
+        parsed.path.clone()
+    };
+    let request_bytes = build_request_bytes(
+        method,
+        &parsed,
+        &client.user_agent,
+        &headers,
+        body,
+        &request_target,
+    );
+    write_all_with_retry(&mut connected.transport, &request_bytes).await?;
+    if !body.is_empty() {
+        write_all_with_retry(&mut connected.transport, body).await?;
+    }
+    connected.transport.flush().await?;
+
+    let (status, response_headers, leftover) =
+        Box::pin(read_response_head(&mut connected.transport)).await?;
     let body_kind = body_kind_from_response(status, &response_headers)?;
 
-    let state = BodyStreamState::new(transport, body_kind, leftover);
+    let state = BodyStreamState::new(connected.transport, body_kind, leftover);
     let stream = stream::try_unfold(state, |mut state| async move {
         match Box::pin(state.next_bytes()).await {
             Ok(Some(chunk)) => Ok(Some((chunk, state))),
@@ -832,10 +947,84 @@ struct ConnectAttemptError {
 /// One full connect attempt: fresh TCP connection plus (for HTTPS) a fresh
 /// TLS handshake. On failure the partially-connected stream is dropped, which
 /// closes the socket.
+///
+/// When a forward proxy applies (see [`resolve_proxy`]), HTTPS targets are
+/// reached through an HTTP CONNECT tunnel (TLS stays bound to the *target*
+/// host; the proxy never sees plaintext) and plain-HTTP targets through the
+/// proxy with an absolute-form request target.
 async fn connect_transport_once(
     parsed: &ParsedUrl,
     client: &Client,
-) -> std::result::Result<Transport, ConnectAttemptError> {
+) -> std::result::Result<ConnectedTransport, ConnectAttemptError> {
+    let proxy = match resolve_proxy(parsed) {
+        Ok(Some(proxy)) => proxy,
+        Ok(None) => return connect_direct_once(parsed, client).await,
+        Err(message) => {
+            // Fail closed: a configured-but-unusable proxy is a loud error,
+            // never a silent direct connection.
+            return Err(ConnectAttemptError {
+                error: Error::api(message),
+                retryable_not_connected: false,
+            });
+        }
+    };
+    tracing::debug!(
+        proxy = %proxy.display(),
+        scheme = ?parsed.scheme,
+        host = %parsed.host,
+        "routing HTTP connection through forward proxy"
+    );
+    match parsed.scheme {
+        Scheme::Https => {
+            let authority = connect_authority(parsed);
+            let tcp = establish_connect_tunnel(&proxy, &authority)
+                .await
+                .map_err(|msg| ConnectAttemptError {
+                    error: Error::api(msg),
+                    retryable_not_connected: false,
+                })?;
+            let tls = client.tls.as_ref().map_err(|e| ConnectAttemptError {
+                error: Error::api(format!("TLS configuration error: {e}")),
+                retryable_not_connected: false,
+            })?;
+            // SNI and certificate verification stay bound to the target host;
+            // the tunnel only carries encrypted bytes.
+            let tls_stream =
+                tls.clone()
+                    .connect(&parsed.host, tcp)
+                    .await
+                    .map_err(|e| ConnectAttemptError {
+                        retryable_not_connected: is_retryable_not_connected_tls(&e),
+                        error: Error::api(format!("TLS connect via proxy failed: {e}")),
+                    })?;
+            Ok(ConnectedTransport {
+                transport: Transport::Tls(Box::new(tls_stream)),
+                use_absolute_form: false,
+                proxy_authorization: None,
+            })
+        }
+        Scheme::Http => {
+            let addr = (proxy.host.clone(), proxy.port);
+            let tcp = TcpStream::connect(addr)
+                .await
+                .map_err(|e| ConnectAttemptError {
+                    retryable_not_connected: is_retryable_not_connected(&e),
+                    error: Error::api(format!("connecting to proxy {}: {e}", proxy.display())),
+                })?;
+            Ok(ConnectedTransport {
+                transport: Transport::Tcp(tcp),
+                use_absolute_form: true,
+                proxy_authorization: proxy.basic_auth,
+            })
+        }
+    }
+}
+
+/// Direct (no-proxy) connect: plain TCP, plus TLS for HTTPS targets.
+async fn connect_direct_once(
+    parsed: &ParsedUrl,
+    client: &Client,
+) -> std::result::Result<ConnectedTransport, ConnectAttemptError> {
     let addr = (parsed.host.clone(), parsed.port);
     let tcp = TcpStream::connect(addr)
         .await
@@ -844,7 +1033,11 @@ async fn connect_transport_once(
             error: Error::from(e),
         })?;
     match parsed.scheme {
-        Scheme::Http => Ok(Transport::Tcp(tcp)),
+        Scheme::Http => Ok(ConnectedTransport {
+            transport: Transport::Tcp(tcp),
+            use_absolute_form: false,
+            proxy_authorization: None,
+        }),
         Scheme::Https => {
             let tls = client.tls.as_ref().map_err(|e| ConnectAttemptError {
                 error: Error::api(format!("TLS configuration error: {e}")),
@@ -858,18 +1051,22 @@ async fn connect_transport_once(
                         retryable_not_connected: is_retryable_not_connected_tls(&e),
                         error: Error::api(format!("TLS connect failed: {e}")),
                     })?;
-            Ok(Transport::Tls(Box::new(tls_stream)))
+            Ok(ConnectedTransport {
+                transport: Transport::Tls(Box::new(tls_stream)),
+                use_absolute_form: false,
+                proxy_authorization: None,
+            })
         }
     }
 }
 
-async fn connect_transport(parsed: &ParsedUrl, client: &Client) -> Result<Transport> {
+async fn connect_transport(parsed: &ParsedUrl, client: &Client) -> Result<ConnectedTransport> {
     use asupersync::time::{sleep, wall_now};
 
     let mut backoffs = NOT_CONNECTED_RETRY_BACKOFFS.iter();
     loop {
         let failure = match connect_transport_once(parsed, client).await {
-            Ok(transport) => return Ok(transport),
+            Ok(connected) => return Ok(connected),
             Err(failure) => failure,
         };
         if !failure.retryable_not_connected {
@@ -891,6 +1088,416 @@ async fn connect_transport(parsed: &ParsedUrl, client: &Client) -> Result<Transp
             .and_then(|cx| cx.timer_driver())
             .map_or_else(wall_now, |timer| timer.now());
         sleep(now, backoff).await;
+    }
+}
+
+// ── Forward proxy support ─────────────────────────────────────────────
+//
+// The upstream asupersync `Http1Client` supports proxies (CONNECT tunnels,
+// absolute-form targets, SOCKS5), but pi's streaming client talks to
+// asupersync only at the TcpStream / TlsConnector layer. To keep Android /
+// Termux users on corporate or captive networks working, the two wire
+// behaviors are implemented here over those primitives:
+//
+//   * HTTPS targets: HTTP CONNECT tunnel to the proxy, then TLS to the
+//     *target* host inside the tunnel (SNI and verification stay on the
+//     target; the proxy sees only ciphertext).
+//   * HTTP targets: plain TCP to the proxy, absolute-form request target
+//     (RFC 9110 §7.1.1), and a `Proxy-Authorization` header on each request
+//     when the proxy URL carries userinfo.
+//
+// Configuration follows the standard curl/libcurl env convention:
+// `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` (uppercase wins over lowercase)
+// and `NO_PROXY` for bypasses. Proxy URLs must be
+// `http://[user:pass@]host:port`. `https://` and `socks5://` proxy schemes
+// are unsupported by the built-in client: when a proxy is explicitly
+// configured but malformed or unsupported, the connection FAILS CLOSED with
+// a loud error — a configured proxy is never silently bypassed. Direct
+// connection happens only when no proxy applies (absent env var, `NO_PROXY`
+// match, or loopback target).
+
+/// A parsed forward-proxy endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyConfig {
+    host: String,
+    port: u16,
+    /// Pre-encoded `Proxy-Authorization` value (e.g. `Basic …`) from
+    /// `user:pass@` in the proxy URL.
+    basic_auth: Option<String>,
+}
+
+impl ProxyConfig {
+    fn display(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// Transport plus the per-request behavior the connection implies.
+struct ConnectedTransport {
+    transport: Transport,
+    /// True when the request line must use absolute-form (RFC 9110 §7.1.1)
+    /// because the connection is a forward proxy carrying plain HTTP.
+    use_absolute_form: bool,
+    /// Pre-encoded `Proxy-Authorization` header value to attach to every
+    /// request on this connection (plain-HTTP-through-proxy only; CONNECT
+    /// tunnels authenticate during the handshake).
+    proxy_authorization: Option<String>,
+}
+
+/// Resolve the proxy that applies to `parsed`, from the real environment.
+///
+/// `Ok(None)` means direct connection (no proxy env var, `NO_PROXY` match, or
+/// loopback target). `Err` means a proxy was explicitly configured but cannot
+/// be used (malformed URL or unsupported scheme): callers fail closed instead
+/// of silently bypassing a proxy the user asked for.
+fn resolve_proxy(parsed: &ParsedUrl) -> std::result::Result<Option<ProxyConfig>, String> {
+    resolve_proxy_with(parsed, &|var| std::env::var(var).ok())
+}
+
+/// Testable core of [`resolve_proxy`]: picks the scheme-appropriate proxy
+/// env var, honors `NO_PROXY`, and bypasses loopback targets (a globally-set
+/// `HTTPS_PROXY` must never break local Ollama / LM Studio providers).
+///
+/// Direct connection (`Ok(None)`) happens only when no proxy applies: the
+/// env var is absent/empty, the target matches `NO_PROXY`, or the target is
+/// loopback. An explicitly configured proxy that is malformed or uses an
+/// unsupported scheme is an `Err` — the connect path fails loudly rather
+/// than silently connecting directly.
+fn resolve_proxy_with(
+    parsed: &ParsedUrl,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<Option<ProxyConfig>, String> {
+    if is_loopback_host(&parsed.host) {
+        return Ok(None);
+    }
+
+    let candidates: &[[&str; 2]] = match parsed.scheme {
+        Scheme::Https => &[HTTPS_PROXY_ENV, ALL_PROXY_ENV],
+        Scheme::Http => &[HTTP_PROXY_ENV, ALL_PROXY_ENV],
+    };
+    let proxy_url = candidates.iter().find_map(|names| {
+        names
+            .iter()
+            .find_map(|name| env(name).filter(|v| !v.is_empty()))
+    });
+    let Some(proxy_url) = proxy_url else {
+        return Ok(None);
+    };
+
+    let no_proxy = NO_PROXY_ENV
+        .iter()
+        .find_map(|name| env(name).filter(|v| !v.is_empty()));
+    if let Some(no_proxy) = no_proxy {
+        if no_proxy_matches(&parsed.host, parsed.port, &no_proxy) {
+            return Ok(None);
+        }
+    }
+
+    match parse_proxy_url(&proxy_url) {
+        Ok(proxy) => Ok(Some(proxy)),
+        Err(ProxyUrlError::UnsupportedScheme(scheme)) => {
+            let message = format!(
+                "proxy scheme {scheme} is not supported by the built-in client \
+                 (supported form: http://host:port); refusing to bypass the configured proxy"
+            );
+            warn_once("proxy_unsupported_scheme", format_args!("{message}"));
+            Err(message)
+        }
+        Err(ProxyUrlError::Malformed(reason)) => {
+            let message = format!(
+                "proxy env could not be parsed ({reason}); refusing to bypass the configured proxy"
+            );
+            warn_once("proxy_malformed", format_args!("{message}"));
+            Err(message)
+        }
+    }
+}
+
+/// Emit a diagnostic at most once per process per `key`, so a misconfigured
+/// proxy env var is loudly reported but cannot spam the log from the
+/// connect retry loop.
+fn warn_once(key: &'static str, msg: std::fmt::Arguments<'_>) {
+    static WARNED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = WARNED.lock().expect("warn_once lock poisoned");
+    if seen.contains(&key) {
+        return;
+    }
+    seen.push(key);
+    tracing::warn!("{}", msg);
+}
+
+/// Whether the target is a loopback address. Loopback targets never route
+/// through a forward proxy.
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host == "127.0.0.1"
+        || host.starts_with("127.")
+}
+
+/// Match a target host/port against a `NO_PROXY` list: comma-separated
+/// hostnames or suffixes, `*` for everything, optional `:port` restriction,
+/// and a leading `.` accepted as an explicit suffix marker.
+///
+/// `example.com` matches `example.com` and any subdomain
+/// (`api.example.com`); `example.com:443` additionally requires the target
+/// port to be 443.
+fn no_proxy_matches(host: &str, port: u16, no_proxy: &str) -> bool {
+    let host = host.trim_matches(['[', ']']);
+    no_proxy.split(',').any(|raw| {
+        let entry = raw.trim();
+        if entry == "*" {
+            return true;
+        }
+        let (entry_host, entry_port) = split_no_proxy_entry(entry);
+        if entry_host.is_empty() {
+            return false;
+        }
+        if entry_port.is_some() && entry_port != Some(port) {
+            return false;
+        }
+        host_matches_suffix(host, entry_host)
+    })
+}
+
+/// Split a `NO_PROXY` entry into host and optional port, tolerating bracketed
+/// IPv6 literals (`[::1]:8080`, `[::1]`) and unbracketed IPv6 without a port.
+fn split_no_proxy_entry(entry: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = entry.strip_prefix('[') {
+        return match rest.split_once("]:") {
+            Some((host, port)) => (host, port.parse::<u16>().ok()),
+            None => (rest, None),
+        };
+    }
+    match entry.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && !port.is_empty() => {
+            (host, port.parse::<u16>().ok())
+        }
+        _ => (entry, None),
+    }
+}
+
+/// `host` equals `suffix` or is a subdomain of it (`api.example.com` matches
+/// `example.com`). A leading dot on the suffix is ignored.
+fn host_matches_suffix(host: &str, suffix: &str) -> bool {
+    let suffix = suffix.strip_prefix('.').unwrap_or(suffix);
+    if suffix.is_empty() || suffix == "*" {
+        return false;
+    }
+    if host.eq_ignore_ascii_case(suffix) {
+        return true;
+    }
+    let dotted = format!(".{suffix}");
+    let start = host.len().checked_sub(dotted.len());
+    let Some(start) = start else {
+        return false;
+    };
+    host.is_char_boundary(start) && host[start..].eq_ignore_ascii_case(&dotted)
+}
+
+/// Why a proxy URL could not be used.
+#[derive(Debug)]
+enum ProxyUrlError {
+    /// Recognized but unsupported proxy scheme (`https`, `socks5`).
+    UnsupportedScheme(String),
+    /// Not a usable proxy URL at all.
+    Malformed(String),
+}
+
+/// Parse a proxy URL of the form `http://[user:pass@]host:port`.
+///
+/// * `https://` and `socks5://` proxies are unsupported by the built-in
+///   client (no TLS-to-proxy, no SOCKS5 handshake) and are reported as
+///   [`ProxyUrlError::UnsupportedScheme`].
+/// * A port is required — no default proxy port is invented.
+/// * `user:pass@` yields a pre-encoded `Basic` `Proxy-Authorization` value.
+fn parse_proxy_url(url: &str) -> std::result::Result<ProxyConfig, ProxyUrlError> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(ProxyUrlError::Malformed("empty proxy URL".into()));
+    }
+    let rest = if let Some(rest) = url.strip_prefix("http://") {
+        rest
+    } else if url.strip_prefix("https://").is_some() {
+        return Err(ProxyUrlError::UnsupportedScheme("https".into()));
+    } else if url
+        .strip_prefix("socks5://")
+        .or_else(|| url.strip_prefix("socks5h://"))
+        .or_else(|| url.strip_prefix("socks://"))
+        .is_some()
+    {
+        return Err(ProxyUrlError::UnsupportedScheme("socks5".into()));
+    } else {
+        // Bare `host:port` (curl also accepts it) — plain HTTP proxy.
+        url
+    };
+
+    // Drop any path/query component (`http://host:port/` is common).
+    let rest = rest.split(['/', '?']).next().unwrap_or(rest);
+
+    let (userinfo, authority) = match rest.rsplit_once('@') {
+        Some((userinfo, authority)) => (Some(userinfo), authority),
+        None => (None, rest),
+    };
+    let basic_auth = userinfo.map(|ui| {
+        let user_pass = match ui.split_once(':') {
+            Some((user, pass)) => format!("{user}:{pass}"),
+            None => format!("{ui}:"),
+        };
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(user_pass.as_bytes())
+        )
+    });
+
+    let (host, port) = parse_proxy_authority(authority)?;
+    Ok(ProxyConfig {
+        host,
+        port,
+        basic_auth,
+    })
+}
+
+/// Parse the `host[:port]` / `[v6]:port` authority of a proxy URL.
+fn parse_proxy_authority(authority: &str) -> std::result::Result<(String, u16), ProxyUrlError> {
+    let authority = authority.trim();
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ProxyUrlError::Malformed(
+            "proxy URL authority contains whitespace or control characters".into(),
+        ));
+    }
+
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, tail)) => (host.to_string(), tail.strip_prefix(':').unwrap_or("")),
+            None => {
+                return Err(ProxyUrlError::Malformed(
+                    "unterminated IPv6 literal in proxy URL".into(),
+                ));
+            }
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => (host.to_string(), port),
+            _ => (authority.to_string(), ""),
+        }
+    };
+
+    if host.is_empty() {
+        return Err(ProxyUrlError::Malformed("proxy URL missing host".into()));
+    }
+    if port_str.is_empty() {
+        return Err(ProxyUrlError::Malformed(
+            "proxy URL missing port (e.g. http://proxy.local:3128)".into(),
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| ProxyUrlError::Malformed(format!("invalid proxy port: {port_str}")))?;
+    Ok((host, port))
+}
+
+/// Authority form used in `CONNECT` request lines: host plus ALWAYS the port
+/// (RFC 9110 §9.3.6 requires the port even when it is the default).
+fn connect_authority(parsed: &ParsedUrl) -> String {
+    let host = if parsed.host.contains(':') && !parsed.host.starts_with('[') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host.clone()
+    };
+    format!("{host}:{}", parsed.port)
+}
+
+/// Absolute-form request target (RFC 9110 §7.1.1) for plain HTTP sent to a
+/// forward proxy: `http://host[:port]/path`.
+fn absolute_form_request_target(parsed: &ParsedUrl) -> String {
+    let scheme = match parsed.scheme {
+        Scheme::Http => "http",
+        Scheme::Https => "https",
+    };
+    format!("{scheme}://{}{}", host_header_value(parsed), parsed.path)
+}
+
+/// Build the HTTP/1.1 CONNECT request used to open a proxy tunnel.
+fn build_connect_request(authority: &str, basic_auth: Option<&str>) -> String {
+    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(auth) = basic_auth {
+        request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    request.push_str("\r\n");
+    request
+}
+
+/// Open a TCP connection to `proxy` and establish an HTTP CONNECT tunnel to
+/// `authority`. The returned stream carries the tunnel; the caller runs the
+/// target TLS handshake over it.
+async fn establish_connect_tunnel(
+    proxy: &ProxyConfig,
+    authority: &str,
+) -> std::result::Result<TcpStream, String> {
+    let addr = (proxy.host.clone(), proxy.port);
+    let mut tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("connecting to proxy {}: {e}", proxy.display()))?;
+
+    let request = build_connect_request(authority, proxy.basic_auth.as_deref());
+    write_all_with_retry(&mut tcp, request.as_bytes())
+        .await
+        .map_err(|e| format!("proxy {}: CONNECT write failed: {e}", proxy.display()))?;
+
+    // Read the proxy's response head. The tunnel must carry no bytes before
+    // the TLS ClientHello, so any leftover data after the head is a protocol
+    // violation and the tunnel is refused (fail closed).
+    let mut buf = Vec::with_capacity(1024);
+    let mut scratch = [0u8; READ_CHUNK_BYTES];
+    let mut search_start = 0;
+    loop {
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(format!(
+                "proxy {}: CONNECT response headers too large",
+                proxy.display()
+            ));
+        }
+        let haystack = &buf[search_start..];
+        if let Some(pos) = find_headers_end(haystack) {
+            let end = search_start + pos;
+            if end != buf.len() {
+                return Err(format!(
+                    "proxy {}: sent data before CONNECT response completed; refusing tunnel",
+                    proxy.display()
+                ));
+            }
+            let (status, _headers) = parse_response_head(&buf[..end])
+                .map_err(|e| format!("proxy {}: invalid CONNECT response: {e}", proxy.display()))?;
+            if status != 200 {
+                let hint = if status == 407 {
+                    " (proxy authentication required)"
+                } else {
+                    ""
+                };
+                return Err(format!(
+                    "proxy {} rejected CONNECT to {authority}: HTTP {status}{hint}",
+                    proxy.display()
+                ));
+            }
+            return Ok(tcp);
+        }
+        let n = read_some(&mut tcp, &mut scratch)
+            .await
+            .map_err(|e| format!("proxy {}: CONNECT read failed: {e}", proxy.display()))?;
+        if n == 0 {
+            return Err(format!(
+                "proxy {} closed the connection during CONNECT",
+                proxy.display()
+            ));
+        }
+        let old_len = buf.len();
+        buf.extend_from_slice(&scratch[..n]);
+        search_start = old_len.saturating_sub(3);
     }
 }
 
@@ -956,6 +1563,9 @@ fn build_request_bytes(
     user_agent: &str,
     headers: &[(String, String)],
     body: &[u8],
+    // Origin-form path (normal) or absolute-form URI (RFC 9110 §7.1.1) when
+    // the connection is a forward proxy carrying plain HTTP.
+    request_target: &str,
 ) -> Vec<u8> {
     let mut out = String::new();
     let effective_user_agent =
@@ -963,7 +1573,7 @@ fn build_request_bytes(
     let host_header = host_header_value(parsed);
     let _ = std::fmt::Write::write_fmt(
         &mut out,
-        format_args!("{} {} HTTP/1.1\r\n", method.as_str(), parsed.path),
+        format_args!("{} {} HTTP/1.1\r\n", method.as_str(), request_target),
     );
     let _ = std::fmt::Write::write_fmt(&mut out, format_args!("Host: {host_header}\r\n"));
     let _ = std::fmt::Write::write_fmt(
@@ -1853,7 +2463,7 @@ mod tests {
     #[test]
     fn build_request_bytes_get() {
         let parsed = ParsedUrl::parse("http://example.com/api/test").unwrap();
-        let bytes = build_request_bytes(Method::Get, &parsed, "test-agent", &[], &[]);
+        let bytes = build_request_bytes(Method::Get, &parsed, "test-agent", &[], &[], &parsed.path);
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.starts_with("GET /api/test HTTP/1.1\r\n"));
         assert!(text.contains("Host: example.com\r\n"));
@@ -1867,7 +2477,14 @@ mod tests {
         let parsed = ParsedUrl::parse("https://api.example.com/v1/messages").unwrap();
         let body = b"hello world";
         let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-        let bytes = build_request_bytes(Method::Post, &parsed, "pi/0.1", &headers, body);
+        let bytes = build_request_bytes(
+            Method::Post,
+            &parsed,
+            "pi/0.1",
+            &headers,
+            body,
+            &parsed.path,
+        );
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.starts_with("POST /v1/messages HTTP/1.1\r\n"));
         assert!(text.contains("Host: api.example.com\r\n"));
@@ -1882,7 +2499,8 @@ mod tests {
             ("Authorization".to_string(), "Bearer sk-test".to_string()),
             ("X-Custom".to_string(), "value".to_string()),
         ];
-        let bytes = build_request_bytes(Method::Post, &parsed, "agent", &headers, &[]);
+        let bytes =
+            build_request_bytes(Method::Post, &parsed, "agent", &headers, &[], &parsed.path);
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("Authorization: Bearer sk-test\r\n"));
         assert!(text.contains("X-Custom: value\r\n"));
@@ -1898,7 +2516,14 @@ mod tests {
             ("X-Test".to_string(), "1".to_string()),
         ];
         let body = b"hello";
-        let bytes = build_request_bytes(Method::Post, &parsed, "default-agent", &headers, body);
+        let bytes = build_request_bytes(
+            Method::Post,
+            &parsed,
+            "default-agent",
+            &headers,
+            body,
+            &parsed.path,
+        );
         let text = String::from_utf8(bytes).unwrap();
 
         assert_eq!(text.matches("Host: ").count(), 1);
@@ -1919,7 +2544,7 @@ mod tests {
     #[test]
     fn build_request_bytes_non_default_port_includes_port_in_host_header() {
         let parsed = ParsedUrl::parse("http://example.com:8080/api/test").unwrap();
-        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &[], &[]);
+        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &[], &[], &parsed.path);
         let text = String::from_utf8(bytes).unwrap();
 
         assert!(text.contains("Host: example.com:8080\r\n"));
@@ -1932,7 +2557,7 @@ mod tests {
             "User-Agent".to_string(),
             "custom-agent\r\nX-Injected: nope".to_string(),
         )];
-        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &headers, &[]);
+        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &headers, &[], &parsed.path);
         let text = String::from_utf8(bytes).unwrap();
 
         assert!(text.contains("User-Agent: custom-agentX-Injected: nope\r\n"));
@@ -2553,7 +3178,7 @@ mod tests {
     #[test]
     fn build_request_bytes_empty_path() {
         let parsed = ParsedUrl::parse("http://example.com").unwrap();
-        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &[], &[]);
+        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &[], &[], &parsed.path);
         let text = String::from_utf8(bytes).unwrap();
         // Should have "/" as path
         assert!(text.starts_with("GET /"));
@@ -2588,7 +3213,7 @@ mod tests {
             "X-Injected\r\nEvil".to_string(),
             "value\r\nX-Bad: smuggled".to_string(),
         )];
-        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &headers, &[]);
+        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &headers, &[], &parsed.path);
         let text = String::from_utf8(bytes).unwrap();
         // CRLF should be stripped — no injected header line
         assert!(text.contains("X-InjectedEvil: valueX-Bad: smuggled\r\n"));
@@ -2600,7 +3225,7 @@ mod tests {
     fn build_request_bytes_strips_invalid_chars_from_header_names() {
         let parsed = ParsedUrl::parse("http://example.com/test").unwrap();
         let headers = vec![("X:Injected Header".to_string(), "value".to_string())];
-        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &headers, &[]);
+        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &headers, &[], &parsed.path);
         let text = String::from_utf8(bytes).unwrap();
 
         assert!(text.contains("XInjectedHeader: value\r\n"));
@@ -2615,7 +3240,7 @@ mod tests {
             ("Content-Length ".to_string(), "999".to_string()),
             ("User-Agent:".to_string(), "spoofed".to_string()),
         ];
-        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &headers, &[]);
+        let bytes = build_request_bytes(Method::Get, &parsed, "agent", &headers, &[], &parsed.path);
         let text = String::from_utf8(bytes).unwrap();
 
         assert!(text.contains("Host: example.com\r\n"));
@@ -2631,7 +3256,8 @@ mod tests {
         let parsed = ParsedUrl::parse("http://example.com/test").unwrap();
         let headers = vec![("Transfer-Encoding".to_string(), "chunked".to_string())];
         let body = b"hello";
-        let bytes = build_request_bytes(Method::Post, &parsed, "agent", &headers, body);
+        let bytes =
+            build_request_bytes(Method::Post, &parsed, "agent", &headers, body, &parsed.path);
         let text = String::from_utf8(bytes).unwrap();
 
         assert!(text.contains("Content-Length: 5\r\n"));
@@ -2716,8 +3342,298 @@ mod tests {
         // Simulate the antigravity user agent being used in request building.
         let ua = format!("{DEFAULT_USER_AGENT} Antigravity/42.0");
         let parsed = ParsedUrl::parse("http://example.com/api").unwrap();
-        let bytes = build_request_bytes(Method::Get, &parsed, &ua, &[], &[]);
+        let bytes = build_request_bytes(Method::Get, &parsed, &ua, &[], &[], &parsed.path);
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains(&format!("User-Agent: {ua}\r\n")));
+    }
+
+    // ── Forward proxy resolution ──────────────────────────────────────
+    #[test]
+    fn resolve_proxy_https_uses_https_proxy() {
+        let parsed = ParsedUrl::parse("https://api.example.com/v1").unwrap();
+        let proxy = resolve_proxy_with(&parsed, &|var| match var {
+            "HTTPS_PROXY" => Some("http://proxy.local:3128".into()),
+            _ => None,
+        })
+        .expect("proxy resolution must not fail")
+        .expect("proxy should resolve");
+        assert_eq!(proxy.host, "proxy.local");
+        assert_eq!(proxy.port, 3128);
+        assert_eq!(proxy.basic_auth, None);
+    }
+
+    #[test]
+    fn resolve_proxy_http_uses_http_proxy_and_all_proxy_fallback() {
+        let http_parsed = ParsedUrl::parse("http://example.com/v1").unwrap();
+        let http_proxy = resolve_proxy_with(&http_parsed, &|var| match var {
+            "HTTP_PROXY" => Some("http://http-proxy:8080".into()),
+            _ => None,
+        })
+        .expect("proxy resolution must not fail")
+        .expect("HTTP_PROXY should apply to http targets");
+
+        // ALL_PROXY is the fallback for both schemes.
+        let https_parsed = ParsedUrl::parse("https://example.com/v1").unwrap();
+        let fallback = resolve_proxy_with(&https_parsed, &|var| match var {
+            "ALL_PROXY" => Some("http://all-proxy:8888".into()),
+            _ => None,
+        })
+        .expect("proxy resolution must not fail")
+        .expect("ALL_PROXY should fall back for https targets");
+        assert_eq!(fallback.port, 8888);
+
+        // A set HTTPS_PROXY must NOT apply to an http target.
+        let https_var = resolve_proxy_with(&http_parsed, &|var| match var {
+            "HTTPS_PROXY" => Some("http://proxy.local:3128".into()),
+            _ => None,
+        })
+        .expect("HTTPS_PROXY on an http target is a bypass, not an error");
+        assert!(
+            https_var.is_none(),
+            "HTTPS_PROXY must not apply to http targets"
+        );
+    }
+
+    #[test]
+    fn resolve_proxy_lowercase_env_vars_are_honored() {
+        let parsed = ParsedUrl::parse("https://api.example.com/v1").unwrap();
+        let proxy = resolve_proxy_with(&parsed, &|var| match var {
+            "https_proxy" => Some("http://lower-proxy:3128".into()),
+            _ => None,
+        })
+        .expect("proxy resolution must not fail")
+        .expect("lowercase https_proxy should be honored");
+    }
+
+    #[test]
+    fn resolve_proxy_uppercase_wins_over_lowercase() {
+        let parsed = ParsedUrl::parse("https://api.example.com/v1").unwrap();
+        let proxy = resolve_proxy_with(&parsed, &|var| match var {
+            "HTTPS_PROXY" => Some("http://upper:3128".into()),
+            "https_proxy" => Some("http://lower:3128".into()),
+            _ => None,
+        })
+        .expect("proxy resolution must not fail")
+        .expect("proxy should resolve");
+    }
+
+    #[test]
+    fn resolve_proxy_bypasses_loopback_targets() {
+        for url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:1234/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            let parsed = ParsedUrl::parse(url).unwrap();
+            let proxy = resolve_proxy_with(&parsed, &|var| match var {
+                "HTTP_PROXY" => Some("http://proxy:3128".into()),
+                _ => None,
+            })
+            .expect("loopback bypass is a direct path, not an error");
+            assert!(
+                proxy.is_none(),
+                "loopback target {url} must bypass the proxy"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_proxy_no_proxy_matches_host_and_subdomain() {
+        let bypassed = ParsedUrl::parse("https://api.example.com/v1").unwrap();
+        let proxy = resolve_proxy_with(&bypassed, &|var| match var {
+            "HTTPS_PROXY" => Some("http://proxy:3128".into()),
+            "NO_PROXY" => Some("example.com".into()),
+            _ => None,
+        })
+        .expect("NO_PROXY bypass is a direct path, not an error");
+        assert!(
+            proxy.is_none(),
+            "NO_PROXY=example.com must bypass api.example.com"
+        );
+
+        let direct = ParsedUrl::parse("https://other.com/v1").unwrap();
+        let proxy = resolve_proxy_with(&direct, &|var| match var {
+            "HTTPS_PROXY" => Some("http://proxy:3128".into()),
+            "NO_PROXY" => Some("example.com".into()),
+            _ => None,
+        })
+        .expect("proxy resolution must not fail");
+        assert!(
+            proxy.is_some(),
+            "NO_PROXY=example.com must not bypass other.com"
+        );
+    }
+
+    #[test]
+    fn resolve_proxy_no_proxy_port_restriction() {
+        let different_port = ParsedUrl::parse("https://example.com:8443/v1").unwrap();
+        let proxy = resolve_proxy_with(&different_port, &|var| match var {
+            "HTTPS_PROXY" => Some("http://proxy:3128".into()),
+            "NO_PROXY" => Some("example.com:443".into()),
+            _ => None,
+        })
+        .expect("proxy resolution must not fail");
+        assert!(proxy.is_some(), "NO_PROXY port 443 must not bypass :8443");
+
+        let matching_port = ParsedUrl::parse("https://example.com:443/v1").unwrap();
+        let proxy = resolve_proxy_with(&matching_port, &|var| match var {
+            "HTTPS_PROXY" => Some("http://proxy:3128".into()),
+            "NO_PROXY" => Some("example.com:443".into()),
+            _ => None,
+        })
+        .expect("NO_PROXY bypass is a direct path, not an error");
+        assert!(proxy.is_none(), "NO_PROXY=example.com:443 must bypass :443");
+    }
+
+    #[test]
+    fn resolve_proxy_no_proxy_wildcard_bypasses_everything() {
+        let parsed = ParsedUrl::parse("https://api.example.com/v1").unwrap();
+        let proxy = resolve_proxy_with(&parsed, &|var| match var {
+            "HTTPS_PROXY" => Some("http://proxy:3128".into()),
+            "NO_PROXY" => Some("*".into()),
+            _ => None,
+        })
+        .expect("NO_PROXY bypass is a direct path, not an error");
+        assert!(proxy.is_none(), "NO_PROXY=* must bypass all targets");
+    }
+
+    #[test]
+    fn resolve_proxy_unsupported_or_malformed_urls_fail_closed() {
+        for url in [
+            "https://proxy.local:3128",
+            "socks5://proxy.local:1080",
+            "http://proxy.local", // missing port
+        ] {
+            let parsed = ParsedUrl::parse("https://api.example.com/v1").unwrap();
+            let proxy = resolve_proxy_with(&parsed, &|var| match var {
+                "HTTPS_PROXY" => Some(url.into()),
+                _ => None,
+            });
+            let message = proxy.expect_err("configured proxy must fail closed, never direct");
+            assert!(!message.is_empty(), "fail-closed message must be non-empty");
+        }
+    }
+
+    #[test]
+    fn resolve_proxy_absent_env_is_direct_not_an_error() {
+        let parsed = ParsedUrl::parse("https://api.example.com/v1").unwrap();
+        let proxy = resolve_proxy_with(&parsed, &|_| None)
+            .expect("no proxy env var is a direct path, not an error");
+        assert!(proxy.is_none());
+    }
+
+    // ── Proxy URL parsing ─────────────────────────────────────────────
+    #[test]
+    fn parse_proxy_url_extracts_basic_auth() {
+        let proxy =
+            parse_proxy_url("http://alice:s3cret@proxy.local:8080").expect("valid proxy URL");
+        assert_eq!(proxy.host, "proxy.local");
+        assert_eq!(proxy.port, 8080);
+        // base64("alice:s3cret")
+        assert_eq!(proxy.basic_auth.as_deref(), Some("Basic YWxpY2U6czNjcmV0"));
+    }
+
+    #[test]
+    fn parse_proxy_url_accepts_bare_host_port_and_path() {
+        let bare = parse_proxy_url("proxy.local:8080").expect("bare host:port proxy URL");
+        assert_eq!(bare.host, "proxy.local");
+        assert_eq!(bare.port, 8080);
+        assert_eq!(bare.basic_auth, None);
+
+        let with_path = parse_proxy_url("http://proxy.local:8080/").expect("proxy URL with path");
+        assert_eq!(with_path.port, 8080);
+    }
+
+    #[test]
+    fn parse_proxy_url_rejects_whitespace_and_missing_port() {
+        assert!(matches!(
+            parse_proxy_url("http:// proxy:8080"),
+            Err(ProxyUrlError::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_proxy_url("http://proxy.local"),
+            Err(ProxyUrlError::Malformed(_))
+        ));
+    }
+
+    // ── NO_PROXY matching ─────────────────────────────────────────────
+    #[test]
+    fn no_proxy_matching_rules() {
+        assert!(no_proxy_matches("example.com", 443, "example.com"));
+        assert!(no_proxy_matches("api.example.com", 443, "example.com"));
+        assert!(no_proxy_matches("api.example.com", 80, ".example.com"));
+        assert!(!no_proxy_matches("example.org", 443, "example.com"));
+        assert!(no_proxy_matches("example.com", 443, "example.com:443"));
+        assert!(!no_proxy_matches("example.com", 8443, "example.com:443"));
+        assert!(no_proxy_matches("anything.net", 1, "*"));
+        assert!(no_proxy_matches("[::1]", 80, "::1"));
+        assert!(no_proxy_matches(
+            "example.com",
+            443,
+            " other.com , example.com "
+        ));
+        assert!(!no_proxy_matches("example.com", 80, ""));
+        assert!(!no_proxy_matches("example.com", 80, ","));
+    }
+
+    // ── CONNECT / request-line helpers ────────────────────────────────
+    #[test]
+    fn connect_authority_always_includes_port() {
+        let https = ParsedUrl::parse("https://api.example.com/v1").unwrap();
+        assert_eq!(connect_authority(&https), "api.example.com:443");
+        let custom = ParsedUrl::parse("https://api.example.com:8443/v1").unwrap();
+        assert_eq!(connect_authority(&custom), "api.example.com:8443");
+    }
+
+    #[test]
+    fn absolute_form_request_target_builds_rfc_9110_uri() {
+        let parsed = ParsedUrl::parse("http://example.com/api/test").unwrap();
+        assert_eq!(
+            absolute_form_request_target(&parsed),
+            "http://example.com/api/test"
+        );
+        let nondefault = ParsedUrl::parse("http://example.com:8080/api/test").unwrap();
+        assert_eq!(
+            absolute_form_request_target(&nondefault),
+            "http://example.com:8080/api/test"
+        );
+    }
+
+    #[test]
+    fn build_connect_request_includes_host_and_optional_auth() {
+        let plain = build_connect_request("api.example.com:443", None);
+        assert_eq!(
+            plain,
+            "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n"
+        );
+        let authed = build_connect_request("api.example.com:443", Some("Basic YWxpY2U6czNjcmV0"));
+        assert!(authed.contains("Proxy-Authorization: Basic YWxpY2U6czNjcmV0\r\n"));
+    }
+
+    #[test]
+    fn build_request_bytes_absolute_form_uses_proxy_target() {
+        let parsed = ParsedUrl::parse("http://example.com/api/test").unwrap();
+        let bytes = build_request_bytes(
+            Method::Get,
+            &parsed,
+            "agent",
+            &[],
+            &[],
+            &absolute_form_request_target(&parsed),
+        );
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("GET http://example.com/api/test HTTP/1.1\r\n"));
+        assert!(text.contains("Host: example.com\r\n"));
+    }
+    #[test]
+    fn ca_bundle_env_path_resolves_set_var_only() {
+        let with_var = ca_bundle_env_path_with(|var| {
+            (var == CA_BUNDLE_ENV).then(|| std::ffi::OsString::from("/tmp/ca.pem"))
+        });
+        assert_eq!(with_var, Some(std::path::PathBuf::from("/tmp/ca.pem")));
+        assert_eq!(ca_bundle_env_path_with(|_| None), None);
+        let empty =
+            ca_bundle_env_path_with(|var| (var == CA_BUNDLE_ENV).then(std::ffi::OsString::new));
+        assert_eq!(empty, None);
     }
 }

@@ -495,17 +495,26 @@ impl PiApp {
             let share_url = crate::session::get_share_viewer_url(&gist_id);
             drop(temp_path);
 
-            // Copy viewer URL to clipboard (best-effort).
+            // Copy viewer URL to clipboard, using Termux:API on Android.
             #[cfg(feature = "clipboard")]
             {
                 if let Ok(mut clipboard) = ArboardClipboard::new() {
                     let _ = clipboard.set_text(share_url.clone());
                 }
             }
+            #[cfg(target_os = "android")]
+            let clipboard_status = match crate::platform::termux_set_clipboard(&share_url) {
+                Ok(()) => "\nCopied share URL to Termux clipboard.".to_string(),
+                Err(err) => format!("\nCould not copy share URL to Termux clipboard: {err}"),
+            };
+            #[cfg(not(target_os = "android"))]
+            let clipboard_status = String::new();
 
             let privacy = if is_public { "public" } else { "private" };
-            let message =
-                format!("Created {privacy} gist\nShare URL: {share_url}\nGist: {gist_url}");
+            let message = format!(
+                "Created {privacy} gist\nShare URL: {share_url}\nGist: {gist_url}{clipboard_status}"
+            );
+
             let _ = crate::interactive::enqueue_pi_event(
                 &event_tx,
                 &asupersync::Cx::current().unwrap_or_else(asupersync::Cx::for_request),
