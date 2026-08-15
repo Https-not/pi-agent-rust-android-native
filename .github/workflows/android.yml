@@ -1,0 +1,431 @@
+# Android (Termux) target matrix + artifact provenance.
+#
+# Policy (see docs/android-feature-matrix.md and the Cargo.toml [features]
+# comments):
+#   - Builds exactly three feature sets, each in a separate matrix entry:
+#       1. `default`                          (sqlite-sessions + tui)
+#       2. `default + image-resize`
+#       3. `default + wasm-host`              (compile-only; see W^X note below)
+#   - `clipboard` / `full` are deliberately NOT in the matrix: arboard has no
+#     Android backend (1Password/arboard#56), so it is excluded from the
+#     Android dependency graph in Cargo.toml and enabling it on Android fails
+#     explicitly at compile time instead of silently no-op'ing.
+#   - `wasm-host` (wasmtime) is compile-only until an on-device W^X probe
+#     passes: cranelift needs to create executable memory pages on the fly,
+#     which Android SELinux can block (Termux runs as a regular app). The CI
+#     build proves the crate graph compiles for Android; runtime behavior is
+#     unverified and must be probed on a real device. wasmtime (cranelift)
+#     supports 64-bit targets only (x86_64, aarch64), so the wasm-host entries
+#     are restricted to aarch64-linux-android and x86_64-linux-android.
+#   - API coverage: every target links against the Termux minimum API (24,
+#     Android 7.0) and aarch64/x86_64 default builds additionally link against
+#     API 35 (Android 15). image-resize builds at API 24 only: the `image`
+#     crate is pure Rust with no bionic/API coupling, so one API proves it.
+
+name: android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/android.yml"
+      - "docs/termux.md"
+      - "docs/android-feature-matrix.md"
+      - "docs/rpc.md"
+      - "README.md"
+      - "src/**"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/android.yml"
+      - "docs/termux.md"
+      - "README.md"
+      - "docs/rpc.md"
+      - "docs/android-feature-matrix.md"
+      - "src/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NDK_VERSION: "27.3.13750724" # NDK r27d; available on hosted Android runners
+
+jobs:
+  matrix-build:
+    name: Build (${{ matrix.target }} API ${{ matrix.api }} ${{ matrix.features }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ---- default (sqlite-sessions + tui) ----
+          - target: aarch64-linux-android
+            api: 24
+            features: default
+            feature_flags: ""
+            clang_base: aarch64-linux-android
+            toolchain_env: AARCH64_LINUX_ANDROID
+          - target: aarch64-linux-android
+            api: 35
+            features: default
+            feature_flags: ""
+            clang_base: aarch64-linux-android
+            toolchain_env: AARCH64_LINUX_ANDROID
+          - target: armv7-linux-androideabi
+            api: 24
+            features: default
+            feature_flags: ""
+            clang_base: armv7a-linux-androideabi
+            toolchain_env: ARMV7_LINUX_ANDROIDEABI
+          - target: x86_64-linux-android
+            api: 24
+            features: default
+            feature_flags: ""
+            clang_base: x86_64-linux-android
+            toolchain_env: X86_64_LINUX_ANDROID
+          - target: x86_64-linux-android
+            api: 35
+            features: default
+            feature_flags: ""
+            clang_base: x86_64-linux-android
+            toolchain_env: X86_64_LINUX_ANDROID
+          # ---- default + image-resize (pure-Rust; API 24 = Termux minimum) ----
+          - target: aarch64-linux-android
+            api: 24
+            features: image-resize
+            feature_flags: "--features image-resize"
+            clang_base: aarch64-linux-android
+            toolchain_env: AARCH64_LINUX_ANDROID
+          - target: armv7-linux-androideabi
+            api: 24
+            features: image-resize
+            feature_flags: "--features image-resize"
+            clang_base: armv7a-linux-androideabi
+            toolchain_env: ARMV7_LINUX_ANDROIDEABI
+          - target: x86_64-linux-android
+            api: 24
+            features: image-resize
+            feature_flags: "--features image-resize"
+            clang_base: x86_64-linux-android
+            toolchain_env: X86_64_LINUX_ANDROID
+          # ---- default + wasm-host (compile-only until device W^X probe; 64-bit only) ----
+          - target: aarch64-linux-android
+            api: 24
+            features: wasm-host
+            feature_flags: "--features wasm-host"
+            clang_base: aarch64-linux-android
+            toolchain_env: AARCH64_LINUX_ANDROID
+          - target: x86_64-linux-android
+            api: 24
+            features: wasm-host
+            feature_flags: "--features wasm-host"
+            clang_base: x86_64-linux-android
+            toolchain_env: X86_64_LINUX_ANDROID
+    steps:
+      - name: Checkout pi-agent-rust-android-native
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Android NDK (${{ env.NDK_VERSION }})
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "ndk;${{ env.NDK_VERSION }}"
+
+      - name: Install Rust toolchain (nightly)
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # pinned 2026-08-04 (same pin as ci.yml)
+        with:
+          toolchain: nightly-2026-07-05
+          targets: ${{ matrix.target }}
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: android-${{ matrix.target }}-api${{ matrix.api }}-${{ matrix.features }}-${{ env.NDK_VERSION }}
+
+      - name: Configure NDK toolchain env
+        run: |
+          set -euxo pipefail
+          if [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" ]; then
+            NDK_ROOT="$ANDROID_NDK_ROOT"
+          elif [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -d "$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" ]; then
+            NDK_ROOT="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          else
+            echo "::error::Android NDK $NDK_VERSION not found (ANDROID_NDK_ROOT or \$ANDROID_SDK_ROOT/ndk/$NDK_VERSION)"
+            exit 1
+          fi
+          PRE="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANG="$PRE/${{ matrix.clang_base }}${{ matrix.api }}-clang"
+          if [ ! -x "$CLANG" ]; then
+            echo "::error::NDK wrapper not found: $CLANG"
+            exit 1
+          fi
+          LOWER="${{ matrix.toolchain_env }}"
+          LOWER="${LOWER,,}"
+          # rquickjs-sys regenerates its bindings via the `bindgen` feature on
+          # every Android target (upstream ships no pre-generated bindings for
+          # these triples). bindgen's libclang would otherwise default to the
+          # *host* ABI, so pin the clang target triple + bionic sysroot and
+          # use the NDK's own libclang. Without these the generated bindings
+          # match the x86_64 host layout instead of the target (wrong size_t /
+          # struct layouts on 32-bit armv7, host headers everywhere).
+          BINDGEN_ENV="BINDGEN_EXTRA_CLANG_ARGS_${{ matrix.toolchain_env }}"
+          BINDGEN_ARGS="--target=${{ matrix.clang_base }}${{ matrix.api }} --sysroot=$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          LIBCLANG="$(find "$NDK_ROOT/toolchains/llvm/prebuilt" -type f -name libclang.so -print -quit)"
+          if [ -z "$LIBCLANG" ]; then
+            echo "::error::NDK libclang.so not found below $NDK_ROOT/toolchains/llvm/prebuilt"
+            exit 1
+          fi
+          LIBCLANG_PATH="$(dirname "$LIBCLANG")"
+          {
+            echo "BINDGEN_ENV=$BINDGEN_ENV"
+            echo "$BINDGEN_ENV=$BINDGEN_ARGS"
+            echo "BINDGEN_TARGET=${{ matrix.clang_base }}${{ matrix.api }}"
+            echo "BINDGEN_SYSROOT=$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+            echo "LIBCLANG_PATH=$LIBCLANG_PATH"
+            echo "ANDROID_NDK_ROOT=$NDK_ROOT"
+            # Linker + C compiler for rustc and the `cc` build scripts
+            # (rquickjs-sys, ring, tree-sitter, sqlite, ...). The per-API clang
+            # wrapper pins -D__ANDROID_API__ and the bionic sysroot for the
+            # requested API level.
+            echo "CARGO_TARGET_${{ matrix.toolchain_env }}_LINKER=$CLANG"
+            echo "CC_${LOWER}=$CLANG"
+            echo "AR_${LOWER}=$PRE/llvm-ar"
+          } >> "$GITHUB_ENV"
+
+      - name: Assert rquickjs bindgen cross-target args
+        run: |
+          set -euxo pipefail
+          VALUE="${!BINDGEN_ENV:-}"
+          if [ -z "$VALUE" ]; then
+            echo "::error::$BINDGEN_ENV is not set; rquickjs bindgen would target the host ABI"
+            exit 1
+          fi
+          case "$VALUE" in
+            *"--target=$BINDGEN_TARGET"*) ;;
+            *)
+              echo "::error::$BINDGEN_ENV missing --target=$BINDGEN_TARGET: $VALUE"
+              exit 1
+              ;;
+          esac
+          case "$VALUE" in
+            *"--sysroot=$BINDGEN_SYSROOT"*) ;;
+            *)
+              echo "::error::$BINDGEN_ENV missing bionic sysroot: $VALUE"
+              exit 1
+              ;;
+          esac
+          if [ -z "${LIBCLANG_PATH:-}" ] || [ ! -f "$LIBCLANG_PATH/libclang.so" ]; then
+            echo "::error::LIBCLANG_PATH not usable: ${LIBCLANG_PATH:-unset}"
+            exit 1
+          fi
+          echo "bindgen args OK for $BINDGEN_ENV: $VALUE"
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin pi --target "${{ matrix.target }}" ${{ matrix.feature_flags }}
+
+      - name: Inspect binary
+        run: |
+          set -euxo pipefail
+          BIN="target/${{ matrix.target }}/release/pi"
+          test -f "$BIN" && test ! -L "$BIN"
+          file "$BIN"
+          readelf -h "$BIN"
+          echo "--- android ELF note (best effort) ---"
+          readelf -n "$BIN" | grep -A4 "Android" || true
+          ELF_MACHINE="$(readelf -h "$BIN" | awk -F: '/Machine/{gsub(/^ +/,"",$2); print $2}')"
+          {
+            echo "BIN_SHA256=$(sha256sum "$BIN" | cut -d' ' -f1)"
+            echo "BIN_SIZE=$(stat -c %s "$BIN")"
+            echo "ELF_MACHINE=$ELF_MACHINE"
+          } >> "$GITHUB_ENV"
+
+      - name: Emit provenance manifest
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+          ANDROID_API: ${{ matrix.api }}
+          FEATURES: ${{ matrix.features }}
+          FEATURE_FLAGS: ${{ matrix.feature_flags }}
+          RUNTIME_STATUS: ${{ matrix.features == 'wasm-host' && 'compile-only (runtime blocked until device W^X probe)' || 'compile-only (runtime smoke on device pending)' }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ASSET="pi-$BUILD_TARGET-api$ANDROID_API-$FEATURES"
+          cp "target/$BUILD_TARGET/release/pi" "dist/$ASSET"
+          if command -v python3 >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+          "$PYTHON" - <<'PY'
+          import datetime
+          import json
+          import os
+          from pathlib import Path
+
+          target = os.environ["BUILD_TARGET"]
+          api = int(os.environ["ANDROID_API"])
+          features = os.environ["FEATURES"]
+          feature_flags = os.environ["FEATURE_FLAGS"]
+          runtime_status = os.environ["RUNTIME_STATUS"]
+          ndk = os.environ["NDK_VERSION"]
+          asset = f"pi-{target}-api{api}-{features}"
+          binary = Path("dist") / asset
+
+          source_blobs = {}
+          for key, path in [
+              ("cargo_toml", "Cargo.toml"),
+              ("cargo_lock", "Cargo.lock"),
+              ("rust_toolchain", "rust-toolchain.toml"),
+              ("workflow", ".github/workflows/android.yml"),
+          ]:
+              source_blobs[key] = os.popen(f"git rev-parse HEAD:{path}").read().strip()
+
+          rustc = os.popen("rustc -Vv").read().strip().splitlines()
+          rustc_fields = {}
+          for line in rustc[1:]:
+              k, _, v = line.partition(": ")
+              rustc_fields[k.strip()] = v.strip()
+
+          manifest = {
+              "schema": "pi.android.build_manifest.v1",
+              "repo": os.environ.get("GITHUB_REPOSITORY", "unknown"),
+              "run_id": os.environ.get("GITHUB_RUN_ID"),
+              "run_number": os.environ.get("GITHUB_RUN_NUMBER"),
+              "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+              "ref": os.environ.get("GITHUB_REF"),
+              "sha": os.environ.get("GITHUB_SHA"),
+              "target": target,
+              "android_api": api,
+              "ndk_version": ndk,
+              "features": features,
+              "feature_flags": feature_flags,
+              "build_command": (
+                  f"cargo build --release --locked --bin pi --target {target} {feature_flags}"
+              ).rstrip(),
+              "runtime_status": runtime_status,
+              "bindgen": {
+                  "env_var": os.environ.get("BINDGEN_ENV") or None,
+                  "clang_args": (
+                      os.environ.get(os.environ["BINDGEN_ENV"], "")
+                      if os.environ.get("BINDGEN_ENV")
+                      else None
+                  ),
+                  "libclang_path": os.environ.get("LIBCLANG_PATH") or None,
+              },
+              "clipboard": (
+                  "excluded (arboard has no Android backend; enabling `clipboard` on Android "
+                  "fails explicitly at compile time)"
+              ),
+              "source_blobs": source_blobs,
+              "rustc": {
+                  "version": rustc[0] if rustc else None,
+                  **rustc_fields,
+              },
+              "binary": {
+                  "name": asset,
+                  "path": f"dist/{asset}",
+                  "size_bytes": int(os.environ["BIN_SIZE"]),
+                  "sha256": os.environ["BIN_SHA256"],
+                  "elf_machine": os.environ["ELF_MACHINE"],
+              },
+              "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          out = Path(f"dist/android-build-manifest-{asset}.json")
+          out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-${{ matrix.target }}-api${{ matrix.api }}-${{ matrix.features }}
+          path: dist/*
+          if-no-files-found: error
+
+  matrix-summary:
+    name: Merge Android matrix summary
+    needs: matrix-build
+    if: always() && needs.matrix-build.result == 'success' && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download per-entry artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: android-build-*
+          merge-multiple: true
+          path: artifacts
+
+      - name: Merge provenance manifests
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+          "$PYTHON" - <<'PY'
+          import datetime
+          import json
+          import os
+          from pathlib import Path
+
+          artifacts = Path("artifacts")
+          manifests = sorted(artifacts.glob("android-build-manifest-*.json"))
+          if not manifests:
+              raise SystemExit("no android-build-manifest-*.json found in downloaded artifacts")
+          entries = [json.loads(p.read_text(encoding="utf-8")) for p in manifests]
+          seen = set()
+          for entry in entries:
+              key = (entry["target"], entry["android_api"], entry["features"])
+              if key in seen:
+                  raise SystemExit(f"duplicate matrix entry in summary: {key}")
+              seen.add(key)
+              for required in ("sha", "binary", "runtime_status", "android_api", "bindgen"):
+                  if required not in entry:
+                      raise SystemExit(f"manifest missing required key {required!r}: {key}")
+              if not entry["bindgen"].get("env_var") or not entry["bindgen"].get("clang_args"):
+                  raise SystemExit(f"manifest missing bindgen cross-target provenance: {key}")
+
+          summary = {
+              "schema": "pi.android.matrix_summary.v1",
+              "workflow": "android.yml",
+              "run_id": os.environ.get("GITHUB_RUN_ID"),
+              "run_number": os.environ.get("GITHUB_RUN_NUMBER"),
+              "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+              "ref": os.environ.get("GITHUB_REF"),
+              "sha": os.environ.get("GITHUB_SHA"),
+              "entry_count": len(entries),
+              "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "entries": entries,
+          }
+          out = Path("dist/android-matrix-summary.json")
+          out.parent.mkdir(exist_ok=True)
+          out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+          print("Android matrix summary:")
+          for entry in entries:
+              print(
+                  f"  {entry['target']:28} api{entry['android_api']:<3} "
+                  f"{entry['features']:12} {entry['binary']['sha256'][:12]} "
+                  f"{entry['binary']['size_bytes']} bytes  {entry['runtime_status']}"
+              )
+          PY
+
+      - name: Upload matrix summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-matrix-summary
+          path: dist/android-matrix-summary.json
+          if-no-files-found: error

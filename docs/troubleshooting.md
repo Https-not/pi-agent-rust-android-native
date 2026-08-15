@@ -125,6 +125,23 @@ ln -s $(which fdfind) ~/.local/bin/fd
 
 `rg` (ripgrep) is optional but recommended for faster searches.
 
+`npm` (Node.js) is required only for `npm:` package sources and for git
+sources that ship a `package.json`:
+```bash
+# Ubuntu/Debian
+apt install nodejs npm
+
+# macOS
+brew install node
+
+# Termux (Android)
+pkg install nodejs
+```
+
+Local paths and git sources without dependencies need no Node.js. See
+`docs/termux.md` → “Package Sources” for the full Termux compatibility
+matrix.
+
 ## Tool output truncated
 
 Large tool outputs are truncated to protect the context window. Ask for

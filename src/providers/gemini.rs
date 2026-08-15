@@ -25,7 +25,6 @@ use std::pin::Pin;
 
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 const GOOGLE_GEMINI_CLI_BASE: &str = "https://cloudcode-pa.googleapis.com";
-const GOOGLE_ANTIGRAVITY_BASE: &str = "https://daily-cloudcode-pa.sandbox.googleapis.com";
 pub(crate) const DEFAULT_MAX_TOKENS: u32 = 8192;
 
 fn authorization_override(
@@ -139,11 +138,9 @@ impl GeminiProvider {
             let trimmed = self.base_url.trim();
             if trimmed.is_empty() {
                 if self.google_cli_mode {
-                    if self.provider.eq_ignore_ascii_case("google-antigravity") {
-                        GOOGLE_ANTIGRAVITY_BASE
-                    } else {
-                        GOOGLE_GEMINI_CLI_BASE
-                    }
+                    // Antigravity shares the Gemini CLI production Cloud Code
+                    // host; the daily sandbox endpoint is not a stable target.
+                    GOOGLE_GEMINI_CLI_BASE
                 } else {
                     GEMINI_API_BASE
                 }
@@ -1132,6 +1129,57 @@ mod tests {
         assert!(url.contains("gemini-2.0-flash"));
         assert!(url.contains("streamGenerateContent"));
         assert!(!url.contains("key="));
+    }
+
+    #[test]
+    fn test_google_cli_streaming_url_uses_production_host() {
+        let antigravity = GeminiProvider::new("gemini-3-pro-high")
+            .with_provider_name("google-antigravity")
+            .with_google_cli_mode(true);
+        let url = antigravity.streaming_url();
+        assert!(
+            url.starts_with(
+                "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+            ),
+            "antigravity must stream from the production Cloud Code host, got {url}"
+        );
+        assert!(
+            !url.contains("sandbox"),
+            "sandbox host must not be used: {url}"
+        );
+
+        let gemini_cli = GeminiProvider::new("gemini-2.5-pro")
+            .with_provider_name("google-gemini-cli")
+            .with_google_cli_mode(true);
+        let url = gemini_cli.streaming_url();
+        assert!(
+            url.starts_with(
+                "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+            ),
+            "gemini-cli must stream from the production Cloud Code host, got {url}"
+        );
+        assert!(
+            !url.contains("sandbox"),
+            "sandbox host must not be used: {url}"
+        );
+    }
+
+    #[test]
+    fn test_build_google_cli_request_rejects_empty_project() {
+        let provider = GeminiProvider::new("gemini-2.5-pro");
+        let context = Context::owned(
+            None,
+            vec![Message::User(crate::model::UserMessage {
+                content: UserContent::Text("ping".to_string()),
+                timestamp: 0,
+            })],
+            Vec::new(),
+        );
+        let options = StreamOptions::default();
+        let make_request = || provider.build_request(&context, &options);
+        assert!(build_google_cli_request("gemini-2.5-pro", "", make_request(), false).is_err());
+        assert!(build_google_cli_request("gemini-2.5-pro", "   ", make_request(), false).is_err());
+        assert!(build_google_cli_request("gemini-2.5-pro", "  ", make_request(), true).is_err());
     }
 
     #[derive(Debug, Deserialize)]

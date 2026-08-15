@@ -2067,41 +2067,66 @@ impl PiApp {
                     Ok(path)
                 };
 
-                #[cfg(feature = "clipboard")]
+                #[cfg(target_os = "android")]
                 {
-                    match ArboardClipboard::new()
-                        .and_then(|mut clipboard| clipboard.set_text(text.clone()))
-                    {
-                        Ok(()) => self.status_message = Some("Copied to clipboard".to_string()),
+                    match crate::platform::termux_set_clipboard(&text) {
+                        Ok(()) => {
+                            self.status_message = Some("Copied to clipboard (Termux)".to_string());
+                        }
                         Err(err) => match write_fallback(&text) {
                             Ok(path) => {
                                 self.status_message = Some(format!(
-                                    "Clipboard support is disabled or unavailable ({err}). Wrote to {}",
+                                    "Termux clipboard unavailable ({err}). Wrote to {}",
                                     path.display()
                                 ));
                             }
                             Err(io_err) => {
                                 self.status_message = Some(format!(
-                                    "Clipboard support is disabled or unavailable ({err}); also failed to write fallback file: {io_err}"
+                                    "Termux clipboard unavailable ({err}); also failed to write fallback file: {io_err}"
                                 ));
                             }
                         },
                     }
                 }
 
-                #[cfg(not(feature = "clipboard"))]
+                #[cfg(not(target_os = "android"))]
                 {
-                    match write_fallback(&text) {
-                        Ok(path) => {
-                            self.status_message = Some(format!(
-                                "Clipboard support is disabled. Wrote to {}",
-                                path.display()
-                            ));
+                    #[cfg(feature = "clipboard")]
+                    {
+                        match ArboardClipboard::new()
+                            .and_then(|mut clipboard| clipboard.set_text(text.clone()))
+                        {
+                            Ok(()) => self.status_message = Some("Copied to clipboard".to_string()),
+                            Err(err) => match write_fallback(&text) {
+                                Ok(path) => {
+                                    self.status_message = Some(format!(
+                                        "Clipboard support is disabled or unavailable ({err}). Wrote to {}",
+                                        path.display()
+                                    ));
+                                }
+                                Err(io_err) => {
+                                    self.status_message = Some(format!(
+                                        "Clipboard support is disabled or unavailable ({err}); also failed to write fallback file: {io_err}"
+                                    ));
+                                }
+                            },
                         }
-                        Err(err) => {
-                            self.status_message = Some(format!(
-                                "Clipboard support is disabled; failed to write fallback file: {err}"
-                            ));
+                    }
+
+                    #[cfg(not(feature = "clipboard"))]
+                    {
+                        match write_fallback(&text) {
+                            Ok(path) => {
+                                self.status_message = Some(format!(
+                                    "Clipboard support is disabled. Wrote to {}",
+                                    path.display()
+                                ));
+                            }
+                            Err(err) => {
+                                self.status_message = Some(format!(
+                                    "Clipboard support is disabled; failed to write fallback file: {err}"
+                                ));
+                            }
                         }
                     }
                 }
@@ -2482,6 +2507,13 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
                     message.push_str(
                         "\nPaste the callback URL or authorization code into Pi to continue.",
                     );
+                }
+
+                // Android: hand the authorization URL to the system browser
+                // via `termux-open-url` when available. The URL in the
+                // message above remains the guaranteed fallback.
+                if crate::auth::try_open_browser(&info.url) {
+                    message.push_str("\nOpening in browser…\n");
                 }
 
                 // Spawn a thread to wait for the callback and inject the code

@@ -1,8 +1,9 @@
 //! Host-scale resource admission control for swarm workloads.
 //!
-//! The governor is intentionally conservative and dependency-light: Linux hosts
-//! get live `/proc` sampling, while other platforms keep deterministic fallback
-//! budgets and only enforce request-local limits such as tool-output caps.
+//! The governor is intentionally conservative and dependency-light: Linux and
+//! Android hosts get live `/proc` sampling, while other platforms keep
+//! deterministic fallback budgets and only enforce request-local limits such
+//! as tool-output caps.
 
 use std::{collections::BTreeSet, fmt};
 
@@ -14,7 +15,6 @@ use crate::swarm_activity_ledger::{
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-const PROC_PAGE_SIZE_BYTES: u64 = 4096;
 const DEFAULT_MEMORY_BYTES: u64 = 1_073_741_824;
 const DEFAULT_FD_LIMIT: u64 = 1024;
 const DEFAULT_TOOL_OUTPUT_BYTES: u64 = 128 * 1024 * 1024;
@@ -3284,7 +3284,7 @@ fn decision_reason(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_load_avg_1m() -> Option<f64> {
     std::fs::read_to_string("/proc/loadavg")
         .ok()?
@@ -3294,24 +3294,28 @@ fn read_load_avg_1m() -> Option<f64> {
         .ok()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const fn read_load_avg_1m() -> Option<f64> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_self_rss_bytes() -> Option<u64> {
     let content = std::fs::read_to_string("/proc/self/statm").ok()?;
     let resident_pages: u64 = content.split_whitespace().nth(1)?.parse().ok()?;
-    resident_pages.checked_mul(PROC_PAGE_SIZE_BYTES)
+    // Runtime page size (Android devices can use 16/64 KiB pages); falls back
+    // to 4096. Safe code only — the crate forbids `unsafe`, so `libc::sysconf`
+    // is not an option; see [`crate::platform::runtime_page_size_bytes`].
+    let page_size = u64::try_from(crate::platform::runtime_page_size_bytes()).ok()?;
+    resident_pages.checked_mul(page_size)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const fn read_self_rss_bytes() -> Option<u64> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_mem_total_bytes() -> Option<u64> {
     let content = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in content.lines() {
@@ -3324,12 +3328,12 @@ fn read_mem_total_bytes() -> Option<u64> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const fn read_mem_total_bytes() -> Option<u64> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn count_proc_processes() -> Option<u64> {
     let mut count = 0_u64;
     for entry in std::fs::read_dir("/proc").ok()? {
@@ -3343,23 +3347,23 @@ fn count_proc_processes() -> Option<u64> {
     Some(count)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const fn count_proc_processes() -> Option<u64> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn count_self_fds() -> Option<u64> {
     let count = std::fs::read_dir("/proc/self/fd").ok()?.count();
     u64::try_from(count).ok()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const fn count_self_fds() -> Option<u64> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_open_files_soft_limit() -> Option<u64> {
     let content = std::fs::read_to_string("/proc/self/limits").ok()?;
     for line in content.lines() {
@@ -3375,7 +3379,7 @@ fn read_open_files_soft_limit() -> Option<u64> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const fn read_open_files_soft_limit() -> Option<u64> {
     None
 }

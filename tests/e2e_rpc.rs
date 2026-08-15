@@ -2896,7 +2896,7 @@ fn rpc_bash_nonzero_exit() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn rpc_abort_bash_kills_background_children() {
     let harness = TestHarness::new("rpc_abort_bash_kills_background_children");

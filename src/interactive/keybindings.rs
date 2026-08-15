@@ -247,6 +247,39 @@ impl PiApp {
         }
     }
 
+    /// Termux text-clipboard fallback for the `PasteImage` action.
+    ///
+    /// Image paste is unsupported on Android (the `arboard` crate does not
+    /// compile there), so `Ctrl+V` falls back to inserting clipboard text via
+    /// `termux-clipboard-get`. Returns `None` on non-Android platforms or when
+    /// the Termux clipboard holds no text.
+    #[allow(clippy::missing_const_for_fn)]
+    pub(super) fn paste_text_from_clipboard() -> Option<String> {
+        #[cfg(target_os = "android")]
+        {
+            crate::platform::termux_get_clipboard()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            None
+        }
+    }
+
+    /// Human-readable reason `PasteImage` could not attach an image.
+    ///
+    /// The `Ctrl+V` handler always shows this (or the pasted-text notice) so
+    /// the action never silently no-ops.
+    pub(super) fn paste_image_unavailable_reason() -> String {
+        if cfg!(target_os = "android") {
+            "Image paste is not supported on Termux; clipboard text is empty or Termux:API is not installed".to_string()
+        } else if cfg!(all(feature = "clipboard", feature = "image-resize")) {
+            "No image found in clipboard".to_string()
+        } else {
+            "Image paste is unavailable (built without the clipboard and image-resize features)"
+                .to_string()
+        }
+    }
+
     /// Open external editor with current input text.
     ///
     /// Uses $VISUAL if set, otherwise $EDITOR, otherwise "vi".
@@ -621,9 +654,22 @@ impl PiApp {
                 None
             }
             AppAction::PasteImage => {
-                if let Some(path) = Self::paste_image_from_clipboard() {
-                    self.insert_file_ref_path(&path);
-                    self.status_message = Some("Image attached".to_string());
+                match Self::paste_image_from_clipboard() {
+                    Some(path) => {
+                        self.insert_file_ref_path(&path);
+                        self.status_message = Some("Image attached".to_string());
+                    }
+                    None => {
+                        if let Some(text) = Self::paste_text_from_clipboard() {
+                            self.input.insert_string(&text);
+                            self.status_message = Some(
+                                "Image paste is not supported on Termux; inserted clipboard text"
+                                    .to_string(),
+                            );
+                        } else {
+                            self.status_message = Some(Self::paste_image_unavailable_reason());
+                        }
+                    }
                 }
                 None
             }

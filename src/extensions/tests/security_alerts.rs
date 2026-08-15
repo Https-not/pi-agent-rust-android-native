@@ -1456,7 +1456,7 @@ fn warm_runtime_pool_fingerprint_changes_when_config_or_policy_changes() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn exec_hostcall_truncation_does_not_sigpipe_writer() {
     asupersync::test_utils::run_test(|| async {

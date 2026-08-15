@@ -72,6 +72,9 @@ pub(crate) fn test_current_dir_lock() -> std::sync::MutexGuard<'static, ()> {
 #[global_allocator]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+#[cfg(all(target_os = "android", feature = "jemalloc"))]
+compile_error!("the `jemalloc` feature is unsupported on Android; use the platform allocator");
+
 #[doc(hidden)]
 pub mod acp;
 #[doc(hidden)]

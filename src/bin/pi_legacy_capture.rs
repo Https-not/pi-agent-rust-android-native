@@ -2168,7 +2168,7 @@ child_process.spawn = (command, args, options) => {
         script.push_str("if (typeof origFetch === 'function') {\n");
         script.push_str("  globalThis.fetch = async (url, init) => {\n");
         script.push_str("    const u = typeof url === 'string' ? url : (url && url.url) ? url.url : String(url);\n");
-        script.push_str("    if (u.startsWith('https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:streamGenerateContent')) {\n");
+        script.push_str("    if (u.startsWith('https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent')) {\n");
         script.push_str("      const body = 'data: ");
         script.push_str(&chunk_json.replace('\\', "\\\\").replace('\'', "\\'"));
         script.push_str("\\n\\n';\n");

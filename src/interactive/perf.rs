@@ -418,23 +418,23 @@ impl RssReader for FnRssReader {
     }
 }
 
-/// Reads RSS from /proc/self/statm on Linux.
+/// Reads RSS from /proc/self/statm on Linux and Android.
 pub(super) struct ProcSelfRssReader;
 
-/// Page size in bytes. Hardcoded to 4096 (standard for x86_64/aarch64 Linux)
-/// to avoid unsafe libc::sysconf — crate uses `#![forbid(unsafe_code)]`.
-const PROC_PAGE_SIZE: usize = 4096;
-
+// Page size in bytes. Read from the kernel auxiliary vector at runtime
+// (Android devices can use 16/64 KiB pages), falling back to 4096 — safe
+// code only (the crate forbids `unsafe`, so `libc::sysconf` is not an
+// option); see [`crate::platform::runtime_page_size_bytes`].
 impl RssReader for ProcSelfRssReader {
     fn read_rss_bytes(&self) -> Option<usize> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             // /proc/self/statm: "total_pages resident_pages shared_pages ..."
             let content = std::fs::read_to_string("/proc/self/statm").ok()?;
             let resident_pages: usize = content.split_whitespace().nth(1)?.parse().ok()?;
-            Some(resident_pages * PROC_PAGE_SIZE)
+            Some(resident_pages * crate::platform::runtime_page_size_bytes())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             None
         }
@@ -1532,10 +1532,10 @@ mod tests {
     // ========================================================================
     // Cross-platform fallback tests (PERF-CROSS-PLATFORM / bd-32sj0)
     // Verify MemoryMonitor degrades gracefully when RssReader returns None
-    // (i.e. on non-Linux platforms where /proc/self/statm is unavailable).
+    // (i.e. on platforms without /proc/self/statm, e.g. non-Linux/non-Android).
     // ========================================================================
 
-    /// An RssReader that always returns None — simulates non-Linux platforms.
+    /// An RssReader that always returns None — simulates hosts without /proc.
     struct NullRssReader;
 
     impl RssReader for NullRssReader {
@@ -1627,12 +1627,12 @@ mod tests {
     }
 
     #[test]
-    fn proc_self_rss_reader_returns_some_on_linux() {
+    fn proc_self_rss_reader_returns_some_on_linux_and_android() {
         let reader = ProcSelfRssReader;
         let result = reader.read_rss_bytes();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         assert!(result.is_some());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         assert!(result.is_none());
     }
 

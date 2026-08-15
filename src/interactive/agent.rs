@@ -737,13 +737,19 @@ impl PiApp {
                 verification_uri,
                 expires_in,
             } => {
-                let message = format!(
+                let mut message = format!(
                     "OAuth login: {provider}\n\n\
 Open this URL:\n{verification_uri}\n\n\
 If prompted, enter this code: {user_code}\n\
 Code expires in {expires_in} seconds.\n\n\
 After approving access in the browser, press Enter in Pi to complete login."
                 );
+                // Android: hand the verification URL to the system browser
+                // via `termux-open-url` when available. The URL and code in
+                // the message above remain the guaranteed fallback.
+                if crate::auth::try_open_browser(&verification_uri) {
+                    message.push_str("\nOpening in browser…\n");
+                }
                 self.messages.push(ConversationMessage {
                     role: MessageRole::System,
                     content: message,
